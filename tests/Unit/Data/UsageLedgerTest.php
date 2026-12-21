@@ -50,7 +50,8 @@ it('records separate cache counters and tool outcomes', function (): void {
         [],
     );
     $toolRow = Capsule::table('usage_ledger')->where('kind', 'tool')->first();
-    expect((bool) $toolRow->tool_succeeded)->toBeFalse();
+    expect($toolRow->tool_succeeded)->not->toBeNull()
+        ->and((bool) $toolRow->tool_succeeded)->toBeFalse();
 });
 
 /**
