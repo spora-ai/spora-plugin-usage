@@ -85,6 +85,12 @@ final class ConfigurationScope
             $config = LLMDriverConfiguration::query()->find($id);
             return $config === null ? null : (bool) $config->is_global;
         }
+
+        return $this->agentUsesGlobalConfig($context);
+    }
+
+    private function agentUsesGlobalConfig(MeteringContext $context): ?bool
+    {
         $agent = Agent::query()->find($context->agentId);
 
         if ($agent === null) {

@@ -164,15 +164,9 @@ final class UsageLimitService
     private function decisionFor(OwnerScope $owner, stdClass $limit, MeteringContext $context, array $quote, array $pending): ?UsageDecision
     {
         $unit = $this->asString($limit->unit ?? null);
-        $counter = self::COUNTERS[$unit] ?? null;
-
-        if ($counter === null) {
-            $this->logger?->warning('Usage limit carries an unknown unit — it cannot be evaluated', [
-                'owner_type' => $owner->type,
-                'owner_id'   => $owner->id,
-                'unit'       => $unit,
-            ]);
-
+        $counter = $this->counterFor($owner, $unit);
+        $cost = $counter === null ? null : ($quote[$counter] ?? null);
+        if ($counter === null || $cost === 0 || $cost === 0.0) {
             return null;
         }
 
@@ -180,11 +174,6 @@ final class UsageLimitService
         $windowSize = (int) ($limit->window_size ?? 1);
         $cap = $this->asFloat($limit->cap ?? null);
         $spend = $this->spendFor($owner, $window, $windowSize, $counter, $context);
-
-        $cost = $quote[$counter] ?? null;
-        if ($cost === 0 || $cost === 0.0) {
-            return null;
-        }
 
         $spend += $pending[$counter] ?? 0;
         if (round($spend, 8) < round($cap, 8) && round($spend + ($cost ?? 0), 8) <= round($cap, 8)) {
@@ -200,6 +189,20 @@ final class UsageLimitService
             mode: $mode,
             scope: $window . ':' . $unit,
         );
+    }
+
+    private function counterFor(OwnerScope $owner, string $unit): ?string
+    {
+        $counter = self::COUNTERS[$unit] ?? null;
+        if ($counter === null) {
+            $this->logger?->warning('Usage limit carries an unknown unit — it cannot be evaluated', [
+                'owner_type' => $owner->type,
+                'owner_id'   => $owner->id,
+                'unit'       => $unit,
+            ]);
+        }
+
+        return $counter;
     }
 
     /**

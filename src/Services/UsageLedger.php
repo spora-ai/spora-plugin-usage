@@ -82,6 +82,11 @@ final class UsageLedger
         DateTimeImmutable $occurredAt,
     ): void {
         $isLlm = $usage instanceof LlmUsage;
+        $cached = match (true) {
+            $usage instanceof ToolUsage => 0,
+            $usage->usage->provider === 'anthropic' => $usage->usage->cacheReadTokens,
+            default => $usage->cachedTokens(),
+        };
 
         LedgerRow::create([
             'principal_id'  => $context->principalId,
@@ -95,7 +100,7 @@ final class UsageLedger
             'operation'     => $isLlm ? null : $usage->operation,
             'input_tokens'  => $isLlm ? $usage->inputTokens() : 0,
             'output_tokens' => $isLlm ? $usage->outputTokens() : 0,
-            'cached_tokens' => $isLlm ? ($usage->usage->provider === 'anthropic' ? $usage->usage->cacheReadTokens : $usage->cachedTokens()) : 0,
+            'cached_tokens' => $cached,
             'cache_creation_tokens' => $isLlm ? $usage->usage->cacheCreationTokens : 0,
             'tool_succeeded' => $isLlm ? null : $usage->succeeded,
             'credits'       => CreditAmount::round($credits),
