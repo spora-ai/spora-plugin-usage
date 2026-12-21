@@ -24,18 +24,20 @@ final readonly class LlmPrice
     /**
      * What one provider request costs.
      *
-     * The cached tokens are a subset of the input tokens for OpenAI, whose
-     * `Usage::$cachedTokens` is `prompt_tokens_details.cached_tokens`, and
-     * are zero for Anthropic, whose separate counters are not surfaced here.
-     * Subtracting them before charging the discounted rate is therefore
-     * right for OpenAI and degrades to the plain input rate for Anthropic.
+     * Anthropic reports cache reads and writes outside the input count.
+     * Other providers include cache tokens in input. Cache writes use the
+     * ordinary input rate until a separate write price is configured.
      */
     public function creditsFor(LlmUsage $usage): float
     {
-        $cached = min($usage->cachedTokens(), $usage->inputTokens());
+        $anthropic = $usage->usage->provider === 'anthropic';
+        $cached = $anthropic ? $usage->usage->cacheReadTokens : min($usage->cachedTokens(), $usage->inputTokens());
+        $input = $anthropic
+            ? $usage->inputTokens() + $usage->usage->cacheCreationTokens
+            : max(0, $usage->inputTokens() - $cached);
 
         return CreditAmount::round(
-            ($usage->inputTokens() - $cached) * $this->inputPrice
+            $input * $this->inputPrice
             + $cached * $this->cachedPrice
             + $usage->outputTokens() * $this->outputPrice,
         );

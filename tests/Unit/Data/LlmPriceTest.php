@@ -45,6 +45,26 @@ it('never charges a negative amount when the cached count exceeds the input coun
     expect($credits)->toBe(0.5);
 });
 
+it('charges separate Anthropic cache reads and writes at their respective rates', function (): void {
+    $usage = new LlmUsage(
+        usage: new Usage(inputTokens: 100, outputTokens: 20, cacheCreationTokens: 50, cacheReadTokens: 900, provider: 'anthropic'),
+        provider: 'anthropic',
+        model: 'test',
+    );
+
+    expect((new LlmPrice(1, 2, 0.1))->creditsFor($usage))->toBe(280.0);
+});
+
+it('does not count OpenAI cache writes twice', function (): void {
+    $usage = new LlmUsage(
+        usage: new Usage(inputTokens: 100, outputTokens: 20, cachedTokens: 30, cacheCreationTokens: 20, provider: 'openai'),
+        provider: 'openai_compatible',
+        model: 'test',
+    );
+
+    expect((new LlmPrice(1, 2, 0.1))->creditsFor($usage))->toBe(113.0);
+});
+
 it('charges a tool per call, whether the call succeeded or not', function (): void {
     $price = new ToolPrice(callPrice: 1.5);
 

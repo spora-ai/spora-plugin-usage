@@ -6,6 +6,7 @@ use Illuminate\Database\Capsule\Manager as Capsule;
 use Spora\Drivers\ValueObjects\Usage;
 use Spora\Metering\LlmSubject;
 use Spora\Metering\LlmUsage;
+use Spora\Metering\ToolSubject;
 use Spora\Metering\ToolUsage;
 use Spora\Metering\UsageDecision;
 use Spora\Plugins\Usage\Services\ConfigurationScope;
@@ -45,6 +46,15 @@ it('blocks a run whose credit pool is exhausted', function (): void {
         ->and($decision?->mode)->toBe(UsageDecision::MODE_HARD)
         ->and($decision?->isHard())->toBeTrue();
 });
+
+it('honours exhausted token limits without model bounds but allows tools', function (string $unit): void {
+    $id = createUserPrincipal(UsageFixtures::createUser());
+    UsageFixtures::seedLimit('principal', $id, 'day', 1, $unit, 0);
+    $meter = usageMeter();
+    expect($meter->evaluate(UsageFixtures::context($id), new LlmSubject('example', 'unknown'))?->scope)
+        ->toBe('day:' . $unit)
+        ->and($meter->evaluate(UsageFixtures::context($id), new ToolSubject('example', 'ExampleTool', null)))->toBeNull();
+})->with(['total_tokens', 'output_tokens']);
 
 it('does not block an owner that has no credit pool at all', function (): void {
     $userId = UsageFixtures::createUser();
@@ -246,7 +256,7 @@ it('does not bill a provider request the principal ran with their own key', func
         ->and(UsageFixtures::floatValue(Capsule::table('usage_credits')->value('balance')))->toBe(10.0);
 });
 
-it('does not bill a tool call the principal configured for themselves', function (): void {
+it('does not exempt unrelated tool settings from billing', function (): void {
     $userId = UsageFixtures::createUser();
     $principalId = createUserPrincipal($userId);
 
@@ -269,12 +279,12 @@ it('does not bill a tool call the principal configured for themselves', function
         new ToolUsage('calculator', 'Spora\\Tools\\CalculatorTool', null, true),
     );
 
-    expect(UsageFixtures::floatValue(Capsule::table('usage_ledger')->value('credits')))->toBe(0.0)
+    expect(UsageFixtures::floatValue(Capsule::table('usage_ledger')->value('credits')))->toBe(0.5)
         ->and(UsageFixtures::intValue(Capsule::table('usage_ledger')->value('priced')))->toBe(1)
-        ->and(UsageFixtures::intValue(Capsule::table('usage_ledger')->value('billed')))->toBe(0)
+        ->and(UsageFixtures::intValue(Capsule::table('usage_ledger')->value('billed')))->toBe(1)
         // The call still counts as a call.
         ->and(UsageFixtures::intValue(Capsule::table('usage_buckets')->value('tool_calls')))->toBe(1)
-        ->and(UsageFixtures::floatValue(Capsule::table('usage_credits')->value('balance')))->toBe(10.0);
+        ->and(UsageFixtures::floatValue(Capsule::table('usage_credits')->value('balance')))->toBe(9.5);
 });
 
 it('records but does not bill a call whose agent is gone', function (): void {
@@ -306,4 +316,74 @@ it('records but does not bill a call whose agent is gone', function (): void {
         ->and(UsageFixtures::intValue(Capsule::table('usage_ledger')->value('priced')))->toBe(1)
         ->and(UsageFixtures::intValue(Capsule::table('usage_ledger')->value('billed')))->toBe(0)
         ->and(UsageFixtures::intValue(Capsule::table('usage_ledger')->value('input_tokens')))->toBe(1000);
+});
+
+it('preserves the reported payer when recording without a preflight snapshot', function (): void {
+    $id = createUserPrincipal(UsageFixtures::createUser());
+    $config = UsageFixtures::seedLlmConfiguration('Global', isGlobal: true);
+    Capsule::table('usage_prices')->insert(['kind' => 'tool', 'key' => 'Example', 'call_price' => 3]);
+    Capsule::table('usage_prices')->insert(['kind' => 'model', 'key' => 'Model', 'input_price' => 0.001]);
+    $context = UsageFixtures::context($id, agentId: 999_999);
+    $meter = usageMeter();
+    $tool = ['example', 'Example', null, true];
+    $model = [new Usage(inputTokens: 1000), 'example', 'Model'];
+    if (property_exists(ToolUsage::class, 'credentialSource')) {
+        $tool[] = 'principal';
+    }
+    if (property_exists(LlmUsage::class, 'llmConfigId')) {
+        $model[] = $config;
+    }
+    $meter->recordToolUsage($context, new ToolUsage(...$tool));
+    $meter->recordLlmUsage($context, new LlmUsage(...$model));
+    expect((float) Capsule::table('usage_ledger')->where('kind', 'tool')->sole()->credits)->toBe(0.0)
+        ->and((float) Capsule::table('usage_ledger')->where('kind', 'llm')->sole()->credits)->toBe(1.0);
+})->skip(!property_exists(ToolUsage::class, 'credentialSource'), 'Core does not expose credential provenance.');
+
+it('reserves the price of an in-flight call and settles the original price once', function (): void {
+    $id = createUserPrincipal(UsageFixtures::createUser());
+    UsageFixtures::seedPool('principal', $id, 1);
+    Capsule::table('usage_prices')->insert(['kind' => 'tool', 'key' => 'Example', 'call_price' => 0.8]);
+    $first = usageMeter();
+    $context = UsageFixtures::context($id);
+    $subject = new ToolSubject('example', 'Example', null);
+
+    expect($first->evaluate($context, $subject))->toBeNull()
+        ->and(usageMeter()->evaluate(UsageFixtures::context($id), $subject)?->isHard())->toBeTrue();
+    Capsule::table('usage_prices')->update(['call_price' => 2]);
+    $first->recordToolUsage($context, new ToolUsage('example', 'Example', null, false));
+    expect(Capsule::table('usage_reservations')->count())->toBe(0)
+        ->and((float) Capsule::table('usage_credits')->value('balance'))->toBe(0.2)
+        ->and((float) Capsule::table('usage_ledger')->value('credits'))->toBe(0.8);
+});
+
+it('allows explicitly free tools on an empty pool and counts calls against independent limits', function (): void {
+    $id = createUserPrincipal(UsageFixtures::createUser());
+    UsageFixtures::seedPool('principal', $id, 0);
+    UsageFixtures::seedLimit('principal', $id, 'day', 1, 'tool_calls', 1);
+    Capsule::table('usage_prices')->insert(['kind' => 'tool', 'key' => 'Example', 'call_price' => 0]);
+    $subject = new ToolSubject('example', 'Example', null);
+    expect(usageMeter()->evaluate(UsageFixtures::context($id), $subject))->toBeNull()
+        ->and(usageMeter()->evaluate(UsageFixtures::context($id), $subject)?->scope)->toBe('day:tool_calls');
+    Capsule::table('usage_reservations')->update(['expires_at' => time() - 1]);
+    expect(usageMeter()->evaluate(UsageFixtures::context($id), $subject))->toBeNull();
+});
+
+it('fails closed on a preflight error when the application requires a policy', function (): void {
+    $meter = usageMeter();
+    $meter->setAdmissionPolicy(static fn() => null);
+    $id = createUserPrincipal(UsageFixtures::createUser());
+    Capsule::schema()->drop('usage_credits');
+    expect($meter->evaluate(UsageFixtures::context($id), new ToolSubject('example', 'Example', null))?->scope)
+        ->toBe('usage:unavailable');
+});
+
+it('cancels a reservation without spending credits or recording a provider response', function (): void {
+    $id = createUserPrincipal(UsageFixtures::createUser());
+    $meter = usageMeter();
+    $context = UsageFixtures::context($id);
+    expect($meter->evaluate($context, new LlmSubject('example', 'model')))->toBeNull()
+        ->and(Capsule::table('usage_reservations')->count())->toBe(1);
+    $meter->cancelReservation($context);
+    expect(Capsule::table('usage_reservations')->count())->toBe(0)
+        ->and(Capsule::table('usage_ledger')->count())->toBe(0);
 });

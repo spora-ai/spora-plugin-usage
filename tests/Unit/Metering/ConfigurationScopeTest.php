@@ -10,6 +10,26 @@ use Spora\Metering\ToolSubject;
 use Spora\Plugins\Usage\Services\ConfigurationScope;
 use Spora\Plugins\Usage\Tests\Unit\Metering\Support\UsageFixtures;
 
+function scopeLlmSubject(?int $configId = null): LlmSubject
+{
+    $args = ['provider' => 'openai_compatible', 'model' => 'gpt-4o'];
+    if (property_exists(LlmSubject::class, 'llmConfigId')) {
+        $args['llmConfigId'] = $configId;
+    }
+
+    return (new ReflectionClass(LlmSubject::class))->newInstanceArgs($args);
+}
+
+function scopeToolSubject(?string $source = 'installation'): ToolSubject
+{
+    $args = ['toolName' => 'calculator', 'toolClass' => 'Spora\\Tools\\CalculatorTool', 'operation' => null];
+    if (property_exists(ToolSubject::class, 'credentialSource')) {
+        $args['credentialSource'] = $source;
+    }
+
+    return (new ReflectionClass(ToolSubject::class))->newInstanceArgs($args);
+}
+
 /**
  * A subject of a kind the plugin does not know.
  *
@@ -32,13 +52,13 @@ it('calls a model on the installation when the model configuration is global', f
     $principalId = createUserPrincipal($userId);
     $agentId = createAgentWithPrincipal($userId);
 
-    UsageFixtures::seedLlmConfiguration('The installation default', isGlobal: true);
+    $config = UsageFixtures::seedLlmConfiguration('The installation default', isGlobal: true);
 
     $scope = new ConfigurationScope();
 
     expect($scope->isInstallationScoped(
         UsageFixtures::context($principalId, agentId: $agentId),
-        new LlmSubject('openai_compatible', 'gpt-4o'),
+        scopeLlmSubject($config),
     ))->toBeTrue();
 });
 
@@ -54,7 +74,7 @@ it('does not call a model on the installation when the principal has a model of 
 
     expect($scope->isInstallationScoped(
         UsageFixtures::context($principalId, agentId: $agentId),
-        new LlmSubject('openai_compatible', 'gpt-4o'),
+        scopeLlmSubject($own),
     ))->toBeFalse();
 });
 
@@ -91,11 +111,11 @@ it('calls a tool on the installation when the principal has no configuration of 
 
     expect($scope->isInstallationScoped(
         UsageFixtures::context($principalId),
-        new ToolSubject('calculator', 'Spora\\Tools\\CalculatorTool', null),
+        scopeToolSubject(),
     ))->toBeTrue();
 });
 
-it('does not call a tool on the installation when the principal configured it themselves', function (): void {
+it('does not infer private credentials from a tool settings row on older cores', function (): void {
     $userId = UsageFixtures::createUser();
     $principalId = createUserPrincipal($userId);
 
@@ -105,9 +125,21 @@ it('does not call a tool on the installation when the principal configured it th
 
     expect($scope->isInstallationScoped(
         UsageFixtures::context($principalId),
-        new ToolSubject('calculator', 'Spora\\Tools\\CalculatorTool', null),
-    ))->toBeFalse();
+        scopeToolSubject(),
+    ))->toBeTrue();
 });
+
+it('uses the credential source of the call when available', function (): void {
+    $userId = UsageFixtures::createUser();
+    $principalId = createUserPrincipal($userId);
+    UsageFixtures::seedToolConfiguration($principalId, 'Spora\\Tools\\CalculatorTool');
+    $scope = new ConfigurationScope();
+    $context = UsageFixtures::context($principalId);
+
+    expect($scope->isInstallationScoped($context, scopeToolSubject('installation')))->toBeTrue()
+        ->and($scope->isInstallationScoped($context, scopeToolSubject('principal')))->toBeFalse()
+        ->and($scope->isInstallationScoped($context, scopeToolSubject(null)))->toBeTrue();
+})->skip(!property_exists(ToolSubject::class, 'credentialSource'), 'Core does not expose credential provenance.');
 
 it('calls a subject it does not recognise on the installation', function (): void {
     $userId = UsageFixtures::createUser();
@@ -125,10 +157,9 @@ it('does not bill a call whose scope cannot be resolved, and says so', function 
     $userId = UsageFixtures::createUser();
     $principalId = createUserPrincipal($userId);
 
-    // The table the scope is read from is gone — an install whose core is
-    // older than the plugin. The event must still be recorded, and the
-    // principal must not be charged for it.
-    Capsule::schema()->drop('tool_user_settings');
+    $agentId = createAgentWithPrincipal($userId);
+    $config = UsageFixtures::seedLlmConfiguration('Global', isGlobal: true);
+    Capsule::schema()->drop('llm_driver_configurations');
 
     $logger = Mockery::mock(LoggerInterface::class);
     $logger->shouldReceive('warning')->once();
@@ -136,7 +167,7 @@ it('does not bill a call whose scope cannot be resolved, and says so', function 
     $scope = new ConfigurationScope($logger);
 
     expect($scope->isInstallationScoped(
-        UsageFixtures::context($principalId),
-        new ToolSubject('calculator', 'Spora\\Tools\\CalculatorTool', null),
+        UsageFixtures::context($principalId, agentId: $agentId),
+        scopeLlmSubject($config),
     ))->toBeFalse();
 });

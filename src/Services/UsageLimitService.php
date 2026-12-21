@@ -47,12 +47,12 @@ final class UsageLimitService
      * A hard breach beats a soft one and, among equals, the first one found
      * wins. Null when no limit is breached.
      */
-    public function evaluate(OwnerScope $owner, MeteringContext $context): ?UsageDecision
+    public function evaluate(OwnerScope $owner, MeteringContext $context, array $quote = [], array $pending = []): ?UsageDecision
     {
         $worst = null;
 
         foreach ($this->enabledLimits($owner, $context) as $limit) {
-            $decision = $this->decisionFor($owner, $limit, $context);
+            $decision = $this->decisionFor($owner, $limit, $context, $quote, $pending);
 
             if ($decision === null) {
                 continue;
@@ -92,8 +92,7 @@ final class UsageLimitService
             return $this->defaultLimits($owner);
         } catch (Throwable $e) {
             $this->logFailure('limits', $owner, $context, $e);
-
-            return [];
+            throw $e;
         }
     }
 
@@ -162,7 +161,7 @@ final class UsageLimitService
         return $this->principalTypes[$principalId];
     }
 
-    private function decisionFor(OwnerScope $owner, stdClass $limit, MeteringContext $context): ?UsageDecision
+    private function decisionFor(OwnerScope $owner, stdClass $limit, MeteringContext $context, array $quote, array $pending): ?UsageDecision
     {
         $unit = $this->asString($limit->unit ?? null);
         $counter = self::COUNTERS[$unit] ?? null;
@@ -182,9 +181,13 @@ final class UsageLimitService
         $cap = $this->asFloat($limit->cap ?? null);
         $spend = $this->spendFor($owner, $window, $windowSize, $counter, $context);
 
-        // A spend that could not be read and a spend under the cap are the
-        // same answer: this limit is not breached.
-        if ($spend === null || round($spend, 8) < round($cap, 8)) {
+        $cost = $quote[$counter] ?? null;
+        if ($cost === 0 || $cost === 0.0) {
+            return null;
+        }
+
+        $spend += $pending[$counter] ?? 0;
+        if (round($spend, 8) < round($cap, 8) && round($spend + ($cost ?? 0), 8) <= round($cap, 8)) {
             return null;
         }
 
@@ -200,7 +203,7 @@ final class UsageLimitService
     }
 
     /**
-     * The spend of one unit in one window, or null when it could not be read.
+     * The meter decides whether an unreadable limit should stop the call.
      */
     private function spendFor(
         OwnerScope $owner,
@@ -208,7 +211,7 @@ final class UsageLimitService
         int $windowSize,
         string $counter,
         MeteringContext $context,
-    ): ?float {
+    ): float {
         try {
             $range = $this->windows->rangeFor($window, $windowSize, new DateTimeImmutable());
 
@@ -228,8 +231,7 @@ final class UsageLimitService
             return $this->asFloat($sum);
         } catch (Throwable $e) {
             $this->logFailure('spend', $owner, $context, $e);
-
-            return null;
+            throw $e;
         }
     }
 
@@ -299,7 +301,7 @@ final class UsageLimitService
         MeteringContext $context,
         Throwable $e,
     ): void {
-        $this->logger?->error('Usage limit evaluation failed — the call proceeds', [
+        $this->logger?->error('Usage limit evaluation failed', [
             'operation'    => $operation,
             'owner_type'   => $owner->type,
             'owner_id'     => $owner->id,

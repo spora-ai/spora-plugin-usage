@@ -21,6 +21,38 @@ function ledgerRow(): ?object
     return Capsule::table('usage_ledger')->first();
 }
 
+it('records separate cache counters and tool outcomes', function (): void {
+    $userId = bootAuth(bootAuthLayer());
+    $principalId = createUserPrincipal($userId);
+    $context = new MeteringContext(1, 1, $principalId, $userId, false);
+    $ledger = new UsageLedger();
+    $ledger->record(
+        $context,
+        new LlmSubject('anthropic', 'test'),
+        new LlmUsage(new Usage(inputTokens: 100, outputTokens: 20, cacheCreationTokens: 50, cacheReadTokens: 900, provider: 'anthropic'), 'anthropic', 'test'),
+        1.0,
+        true,
+        true,
+        [],
+    );
+    $row = ledgerRow();
+    expect((int) $row->cached_tokens)->toBe(900)
+        ->and((int) $row->cache_creation_tokens)->toBe(50)
+        ->and($row->tool_succeeded)->toBeNull();
+
+    $ledger->record(
+        $context,
+        new ToolSubject('test', 'TestTool', null),
+        new ToolUsage('test', 'TestTool', null, false),
+        1.0,
+        true,
+        true,
+        [],
+    );
+    $toolRow = Capsule::table('usage_ledger')->where('kind', 'tool')->first();
+    expect((bool) $toolRow->tool_succeeded)->toBeFalse();
+});
+
 /**
  * @return list<object>
  */
@@ -580,6 +612,8 @@ it('survives a rival writer that commits the same slot first', function (): void
         if (is_object($migration) && method_exists($migration, 'up')) {
             $migration->up();
         }
+        $cacheMigration = require __DIR__ . '/../../../database/migrations/usage_000004_add_cache_and_outcome_to_usage_ledger.php';
+        $cacheMigration->up();
 
         $scope = OwnerScope::principal(1);
         $usage = new LlmUsage(
