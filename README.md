@@ -121,7 +121,7 @@ A preflight locks the owner rows only while it checks balances and limits. Pendi
 
 Older Core versions without token bounds retain threshold checks for model calls. Prices and credential ownership are captured at preflight. A zero price allows a call despite an empty credit pool. Token and call limits still apply.
 
-By default, if the price book cannot be read, the meter logs the failure and continues checking balances, limits and pending usage. It reserves calls and known token bounds and records any admitted call as unpriced without debiting credits. Other preflight failures default to logging the error and allowing the call.
+By default, a failed read only skips the unavailable input. The meter logs the failure and continues checking readable balances, pending usage and limits for each owner. If the price book is unavailable, the meter reserves calls and known token bounds and records any admitted call as unpriced without debiting credits. An unreadable counter or reservation can leave its own cap unenforced. If the transaction itself fails, the default is to log the error and allow the call.
 
 Applications can register a stricter check with `UsageMeter::setAdmissionPolicy()`. It runs under the same owner locks, receives the context, subject and quote, and returns a decision or null. A null credit or token quote indicates an unknown cost or bound. A zero indicates that the call consumes none of that unit. When a policy is installed a failed preflight, including a price lookup error, denies the call.
 

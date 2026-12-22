@@ -66,7 +66,7 @@ final class UsageMeter implements UsageMeterInterface
                 $this->reservations->lock($context);
                 [$price, $billed] = $this->pricing($context, $subject);
                 $quote = $this->quote($subject, $price, $billed);
-                $decision = $this->checkOwners($context, $quote);
+                $decision = $this->checkOwners($context, $subject, $quote);
                 if (!$decision?->isHard() && $this->policy !== null) {
                     $decision = ($this->policy)($context, $subject, $quote) ?? $decision;
                 }
@@ -85,21 +85,21 @@ final class UsageMeter implements UsageMeterInterface
     }
 
     /** @param array<string,int|float|null> $quote */
-    private function checkOwners(MeteringContext $context, array $quote): ?UsageDecision
+    private function checkOwners(MeteringContext $context, MeteringSubject $subject, array $quote): ?UsageDecision
     {
         $worst = null;
         foreach ($this->attribution->scopesFor($context) as $scope) {
-            $pending = $this->reservations->pending($scope);
-            $balance = $this->credits->balance($scope);
+            $pending = $this->read($context, $subject, 'pending', fn() => $this->reservations->pending($scope)) ?? [];
+            $balance = $this->read($context, $subject, 'balance', fn() => $this->credits->balance($scope));
             $cost = $quote['credits'];
             if ($balance !== null && $cost !== 0.0) {
-                $available = CreditAmount::round($balance - $pending['credits']);
+                $available = CreditAmount::round($balance - ($pending['credits'] ?? 0));
                 if ($available <= 0 || ($cost !== null && $available < $cost)) {
                     return new UsageDecision('Insufficient available credits.', scope: 'credits:balance');
                 }
             }
 
-            $decision = $this->limits->evaluate($scope, $context, $quote, $pending);
+            $decision = $this->limits->evaluate($scope, $context, $quote, $pending, failOnError: $this->policy !== null);
             if ($decision?->isHard()) {
                 return $decision;
             }
@@ -109,24 +109,36 @@ final class UsageMeter implements UsageMeterInterface
         return $worst;
     }
 
-    /** @return array{LlmPrice|ToolPrice|null,?bool} */
-    private function pricing(MeteringContext $context, MeteringSubject $subject): array
+    /**
+     * Keep independent limits enforceable when one input is unavailable.
+     * An application policy requires every read to succeed.
+     *
+     * @template T
+     * @param Closure(): T $read
+     * @return T|null
+     */
+    private function read(MeteringContext $context, MeteringSubject $subject, string $operation, Closure $read): mixed
     {
         try {
-            $price = match (true) {
-                $subject instanceof LlmSubject => $this->priceBook->priceForLlm($subject->provider, $subject->model),
-                $subject instanceof ToolSubject => $this->priceBook->priceForTool($subject->toolClass, $subject->operation),
-                default => null,
-            };
+            return $read();
         } catch (Throwable $e) {
             if ($this->policy !== null) {
                 throw $e;
             }
 
-            // An unknown price still permits checking and reserving calls and tokens.
-            $this->logFailure('pricing', $context, $subject->kind(), $e);
-            return [null, null];
+            $this->logFailure($operation, $context, $subject->kind(), $e);
+            return null;
         }
+    }
+
+    /** @return array{LlmPrice|ToolPrice|null,?bool} */
+    private function pricing(MeteringContext $context, MeteringSubject $subject): array
+    {
+        $price = $this->read($context, $subject, 'pricing', fn() => match (true) {
+            $subject instanceof LlmSubject => $this->priceBook->priceForLlm($subject->provider, $subject->model),
+            $subject instanceof ToolSubject => $this->priceBook->priceForTool($subject->toolClass, $subject->operation),
+            default => null,
+        });
 
         return [$price, $price === null ? false : $this->scope->installationPayer($context, $subject)];
     }

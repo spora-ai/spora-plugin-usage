@@ -446,6 +446,42 @@ it('reserves call capacity during a pricing outage', function (): void {
         ->and(usageMeter()->evaluate(UsageFixtures::context($id), $subject)?->scope)->toBe('day:tool_calls');
 });
 
+it('still enforces readable limits when another spend window cannot be evaluated', function (bool $individual): void {
+    $userId = UsageFixtures::createUser();
+    $id = createUserPrincipal($userId);
+    UsageFixtures::seedLimit('principal', $id, 'invalid', 1, 'credits', 100);
+    UsageFixtures::seedLimit($individual ? 'user' : 'principal', $individual ? $userId : $id, 'day', 1, 'llm_calls', 0);
+
+    $decision = usageMeter()->evaluate(UsageFixtures::context($id, $userId), new LlmSubject('example', 'm'));
+    expect($decision?->scope)->toBe('day:llm_calls')
+        ->and(Capsule::table('usage_reservations')->count())->toBe(0);
+})->with([false, true]);
+
+it('denies an unreadable spend window with an application policy', function (): void {
+    $id = createUserPrincipal(UsageFixtures::createUser());
+    UsageFixtures::seedLimit('principal', $id, 'invalid', 1, 'credits', 100);
+    $meter = usageMeter();
+    $meter->setAdmissionPolicy(static fn() => null);
+
+    expect($meter->evaluate(UsageFixtures::context($id), new LlmSubject('example', 'm'))?->scope)
+        ->toBe('usage:unavailable');
+});
+
+it('retains independent limits during partial owner read failures', function (string $failure): void {
+    $userId = UsageFixtures::createUser();
+    $id = createUserPrincipal($userId);
+    UsageFixtures::seedLimit('user', $userId, 'day', 1, 'llm_calls', 0);
+    UsageFixtures::seedPool('user', $userId, 0);
+    if ($failure === 'pending') {
+        Capsule::connection()->statement('ALTER TABLE usage_reservations RENAME COLUMN tool_class TO unavailable');
+    } else {
+        Capsule::schema()->drop($failure);
+    }
+
+    $decision = usageMeter()->evaluate(UsageFixtures::context($id, $userId), new LlmSubject('example', 'm'));
+    expect($decision?->scope)->toBe($failure === 'usage_credits' ? 'day:llm_calls' : 'credits:balance');
+})->with(['usage_credits', 'usage_limits', 'pending']);
+
 it('settles an unpriced call during a pricing outage', function (): void {
     $id = createUserPrincipal(UsageFixtures::createUser());
     UsageFixtures::seedLimit('principal', $id, 'day', 1, 'tool_calls', 1);
