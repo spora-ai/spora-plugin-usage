@@ -119,7 +119,11 @@ Execution deletes eligible ledger details and expired reservations. Active reser
 
 A preflight locks the owner rows only while it checks balances and limits. Pending calls reserve their fixed tool price or a conservative maximum based on the input context window and output allowance. Completion replaces a hold with actual consumption in one transaction. A provider exception releases the hold when Core supports cancellation. Holds expire after 15 minutes in case a worker disappears. Calls that outlive a hold or exceed the provider bounds can exceed a limit. This mechanism does not guarantee exact prepaid billing.
 
-Older Core versions without token bounds retain threshold checks for model calls. Prices and credential ownership are captured at preflight. A zero price allows a call despite an empty credit pool. Token and call limits still apply. The default failure mode logs a failed check and allows the call. Applications can register a stricter check with `UsageMeter::setAdmissionPolicy()`. It runs under the same owner locks, receives the context, subject and quote, and returns a decision or null. A null credit or token quote indicates an unknown cost or bound. A zero indicates that the call consumes none of that unit. When a policy is installed a failed preflight denies the call.
+Older Core versions without token bounds retain threshold checks for model calls. Prices and credential ownership are captured at preflight. A zero price allows a call despite an empty credit pool. Token and call limits still apply.
+
+By default, if the price book cannot be read, the meter logs the failure and continues checking balances, limits and pending usage. It reserves calls and known token bounds and records any admitted call as unpriced without debiting credits. Other preflight failures default to logging the error and allowing the call.
+
+Applications can register a stricter check with `UsageMeter::setAdmissionPolicy()`. It runs under the same owner locks, receives the context, subject and quote, and returns a decision or null. A null credit or token quote indicates an unknown cost or bound. A zero indicates that the call consumes none of that unit. When a policy is installed a failed preflight, including a price lookup error, denies the call.
 
 Run the host schema installer before restarting workers. Schema 4 adds cache writes and tool outcomes. Schema 5 adds transient holds. Stop workers and let pending calls finish before a downgrade. Keep ledger data backed up.
 

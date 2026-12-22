@@ -112,11 +112,21 @@ final class UsageMeter implements UsageMeterInterface
     /** @return array{LlmPrice|ToolPrice|null,?bool} */
     private function pricing(MeteringContext $context, MeteringSubject $subject): array
     {
-        $price = match (true) {
-            $subject instanceof LlmSubject => $this->priceBook->priceForLlm($subject->provider, $subject->model),
-            $subject instanceof ToolSubject => $this->priceBook->priceForTool($subject->toolClass, $subject->operation),
-            default => null,
-        };
+        try {
+            $price = match (true) {
+                $subject instanceof LlmSubject => $this->priceBook->priceForLlm($subject->provider, $subject->model),
+                $subject instanceof ToolSubject => $this->priceBook->priceForTool($subject->toolClass, $subject->operation),
+                default => null,
+            };
+        } catch (Throwable $e) {
+            if ($this->policy !== null) {
+                throw $e;
+            }
+
+            // An unknown price still permits checking and reserving calls and tokens.
+            $this->logFailure('pricing', $context, $subject->kind(), $e);
+            return [null, null];
+        }
 
         return [$price, $price === null ? false : $this->scope->installationPayer($context, $subject)];
     }
@@ -190,12 +200,16 @@ final class UsageMeter implements UsageMeterInterface
 
     private function logFailure(string $operation, MeteringContext $context, string $kind, Throwable $e): void
     {
-        $this->logger?->error('Usage meter failed', [
-            'operation' => $operation,
-            'kind' => $kind,
-            'task_id' => $context->taskId,
-            'principal_id' => $context->principalId,
-            'exception' => $e::class,
-        ]);
+        try {
+            $this->logger?->error('Usage meter failed', [
+                'operation' => $operation,
+                'kind' => $kind,
+                'task_id' => $context->taskId,
+                'principal_id' => $context->principalId,
+                'exception' => $e::class,
+            ]);
+        } catch (Throwable) {
+            // Core treats a thrown meter exception as permission to proceed.
+        }
     }
 }

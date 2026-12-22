@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use Illuminate\Database\Capsule\Manager as Capsule;
+use Psr\Log\LoggerInterface;
 use Spora\Drivers\ValueObjects\Usage;
 use Spora\Metering\LlmSubject;
 use Spora\Metering\LlmUsage;
@@ -19,7 +20,7 @@ use Spora\Plugins\Usage\Services\WindowCalculator;
 use Spora\Plugins\Usage\Tests\Unit\Metering\Support\UsageFixtures;
 use Spora\Plugins\Usage\UsageMeter;
 
-function usageMeter(): UsageMeter
+function usageMeter(?LoggerInterface $logger = null): UsageMeter
 {
     return new UsageMeter(
         new UsageAttribution(),
@@ -28,6 +29,7 @@ function usageMeter(): UsageMeter
         new PriceBook(),
         new UsageLedger(),
         new ConfigurationScope(),
+        $logger,
     );
 }
 
@@ -386,4 +388,77 @@ it('cancels a reservation without spending credits or recording a provider respo
     $meter->cancelReservation($context);
     expect(Capsule::table('usage_reservations')->count())->toBe(0)
         ->and(Capsule::table('usage_ledger')->count())->toBe(0);
+});
+
+it('enforces independent hard limits when prices cannot be read', function (string $unit, bool $individual): void {
+    $userId = UsageFixtures::createUser();
+    $id = createUserPrincipal($userId);
+    UsageFixtures::seedLimit($individual ? 'user' : 'principal', $individual ? $userId : $id, 'day', 1, $unit, 0);
+    Capsule::schema()->drop('usage_prices');
+    $subject = $unit === 'tool_calls' ? new ToolSubject('example', 'Example', null) : new LlmSubject('example', 'm');
+    $decision = usageMeter()->evaluate(UsageFixtures::context($id, triggerUserId: $userId), $subject);
+
+    expect($decision?->isHard())->toBeTrue()
+        ->and($decision?->scope)->toBe('day:' . $unit);
+})->with([
+    ['llm_calls', false],
+    ['tool_calls', false],
+    ['total_tokens', false],
+    ['llm_calls', true],
+    ['tool_calls', true],
+]);
+
+it('fails closed on a pricing outage when an admission policy is installed', function (): void {
+    $id = createUserPrincipal(UsageFixtures::createUser());
+    $meter = usageMeter();
+    $meter->setAdmissionPolicy(static fn() => null);
+    Capsule::schema()->drop('usage_prices');
+
+    expect($meter->evaluate(UsageFixtures::context($id), new LlmSubject('example', 'm'))?->scope)
+        ->toBe('usage:unavailable');
+});
+
+it('keeps hard limits in force even if logging a pricing outage fails', function (): void {
+    $id = createUserPrincipal(UsageFixtures::createUser());
+    UsageFixtures::seedLimit('principal', $id, 'day', 1, 'llm_calls', 0);
+    Capsule::schema()->drop('usage_prices');
+    $logger = Mockery::mock(LoggerInterface::class);
+    $logger->shouldReceive('error')->once()->andThrow(new RuntimeException('Log unavailable'));
+
+    expect(usageMeter($logger)->evaluate(UsageFixtures::context($id), new LlmSubject('example', 'm'))?->scope)
+        ->toBe('day:llm_calls');
+});
+
+it('allows unpriced calls during an outage without a policy or limits', function (): void {
+    $id = createUserPrincipal(UsageFixtures::createUser());
+    Capsule::schema()->drop('usage_prices');
+
+    expect(usageMeter()->evaluate(UsageFixtures::context($id), new LlmSubject('example', 'm')))->toBeNull();
+});
+
+it('reserves call capacity during a pricing outage', function (): void {
+    $id = createUserPrincipal(UsageFixtures::createUser());
+    UsageFixtures::seedLimit('principal', $id, 'day', 1, 'tool_calls', 1);
+    Capsule::schema()->drop('usage_prices');
+    $subject = new ToolSubject('example', 'Example', null);
+
+    expect(usageMeter()->evaluate(UsageFixtures::context($id), $subject))->toBeNull()
+        ->and(usageMeter()->evaluate(UsageFixtures::context($id), $subject)?->scope)->toBe('day:tool_calls');
+});
+
+it('settles an unpriced call during a pricing outage', function (): void {
+    $id = createUserPrincipal(UsageFixtures::createUser());
+    UsageFixtures::seedLimit('principal', $id, 'day', 1, 'tool_calls', 1);
+    Capsule::schema()->drop('usage_prices');
+    $meter = usageMeter();
+    $context = UsageFixtures::context($id);
+    expect($meter->evaluate($context, new ToolSubject('example', 'Example', null)))->toBeNull();
+    $meter->recordToolUsage($context, new ToolUsage('example', 'Example', null, false));
+
+    expect(Capsule::table('usage_reservations')->count())->toBe(0)
+        ->and(Capsule::table('usage_ledger')->count())->toBe(1)
+        ->and((int) Capsule::table('usage_ledger')->value('priced'))->toBe(0)
+        ->and((int) Capsule::table('usage_buckets')->value('tool_calls'))->toBe(1)
+        ->and(usageMeter()->evaluate(UsageFixtures::context($id), new ToolSubject('example', 'Example', null))?->scope)
+        ->toBe('day:tool_calls');
 });
