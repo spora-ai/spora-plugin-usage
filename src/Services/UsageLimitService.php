@@ -47,20 +47,30 @@ final class UsageLimitService
      * A hard breach beats a soft one and, among equals, the first one found
      * wins. Null when no limit is breached.
      */
-    public function evaluate(OwnerScope $owner, MeteringContext $context): ?UsageDecision
-    {
+    public function evaluate(
+        OwnerScope $owner,
+        MeteringContext $context,
+        array $quote = [],
+        array $pending = [],
+        bool $failOnError = false,
+    ): ?UsageDecision {
         $worst = null;
 
-        foreach ($this->enabledLimits($owner, $context) as $limit) {
-            $decision = $this->decisionFor($owner, $limit, $context);
-
-            if ($decision === null) {
+        foreach ($this->enabledLimits($owner, $context, $failOnError) as $limit) {
+            try {
+                $decision = $this->decisionFor($owner, $limit, $quote, $pending);
+            } catch (Throwable $e) {
+                if ($failOnError) {
+                    throw $e;
+                }
+                $this->logFailure('spend', $owner, $context, $e);
                 continue;
             }
 
-            if ($worst === null || ($decision->isHard() && !$worst->isHard())) {
-                $worst = $decision;
+            if ($decision?->isHard()) {
+                return $decision;
             }
+            $worst ??= $decision;
         }
 
         return $worst;
@@ -69,7 +79,7 @@ final class UsageLimitService
     /**
      * @return array<int, stdClass>
      */
-    private function enabledLimits(OwnerScope $owner, MeteringContext $context): array
+    private function enabledLimits(OwnerScope $owner, MeteringContext $context, bool $failOnError): array
     {
         try {
             $rows = Capsule::table('usage_limits')
@@ -91,8 +101,10 @@ final class UsageLimitService
 
             return $this->defaultLimits($owner);
         } catch (Throwable $e) {
+            if ($failOnError) {
+                throw $e;
+            }
             $this->logFailure('limits', $owner, $context, $e);
-
             return [];
         }
     }
@@ -162,29 +174,22 @@ final class UsageLimitService
         return $this->principalTypes[$principalId];
     }
 
-    private function decisionFor(OwnerScope $owner, stdClass $limit, MeteringContext $context): ?UsageDecision
+    private function decisionFor(OwnerScope $owner, stdClass $limit, array $quote, array $pending): ?UsageDecision
     {
         $unit = $this->asString($limit->unit ?? null);
-        $counter = self::COUNTERS[$unit] ?? null;
-
-        if ($counter === null) {
-            $this->logger?->warning('Usage limit carries an unknown unit — it cannot be evaluated', [
-                'owner_type' => $owner->type,
-                'owner_id'   => $owner->id,
-                'unit'       => $unit,
-            ]);
-
+        $counter = $this->counterFor($owner, $unit);
+        $cost = $counter === null ? null : ($quote[$counter] ?? null);
+        if ($counter === null || $cost === 0 || $cost === 0.0) {
             return null;
         }
 
         $window = $this->asString($limit->window ?? null);
         $windowSize = (int) ($limit->window_size ?? 1);
         $cap = $this->asFloat($limit->cap ?? null);
-        $spend = $this->spendFor($owner, $window, $windowSize, $counter, $context);
+        $spend = $this->spendFor($owner, $window, $windowSize, $counter);
 
-        // A spend that could not be read and a spend under the cap are the
-        // same answer: this limit is not breached.
-        if ($spend === null || round($spend, 8) < round($cap, 8)) {
+        $spend += $pending[$counter] ?? 0;
+        if (round($spend, 8) < round($cap, 8) && round($spend + ($cost ?? 0), 8) <= round($cap, 8)) {
             return null;
         }
 
@@ -199,38 +204,38 @@ final class UsageLimitService
         );
     }
 
-    /**
-     * The spend of one unit in one window, or null when it could not be read.
-     */
-    private function spendFor(
-        OwnerScope $owner,
-        string $window,
-        int $windowSize,
-        string $counter,
-        MeteringContext $context,
-    ): ?float {
-        try {
-            $range = $this->windows->rangeFor($window, $windowSize, new DateTimeImmutable());
-
-            $query = Capsule::table('usage_buckets')
-                ->where('owner_type', $owner->type)
-                ->where('owner_id', $owner->id);
-
-            // The window that has no lower bound covers everything ever recorded.
-            if ($range->from !== null) {
-                $query->where('bucket_start', '>=', $range->from);
-            }
-
-            $sum = $query
-                ->where('bucket_start', '<=', $range->to)
-                ->sum($counter);
-
-            return $this->asFloat($sum);
-        } catch (Throwable $e) {
-            $this->logFailure('spend', $owner, $context, $e);
-
-            return null;
+    private function counterFor(OwnerScope $owner, string $unit): ?string
+    {
+        $counter = self::COUNTERS[$unit] ?? null;
+        if ($counter === null) {
+            $this->logger?->warning('Usage limit carries an unknown unit — it cannot be evaluated', [
+                'owner_type' => $owner->type,
+                'owner_id'   => $owner->id,
+                'unit'       => $unit,
+            ]);
         }
+
+        return $counter;
+    }
+
+    private function spendFor(OwnerScope $owner, string $window, int $windowSize, string $counter): float
+    {
+        $range = $this->windows->rangeFor($window, $windowSize, new DateTimeImmutable());
+
+        $query = Capsule::table('usage_buckets')
+            ->where('owner_type', $owner->type)
+            ->where('owner_id', $owner->id);
+
+        // The window that has no lower bound covers everything ever recorded.
+        if ($range->from !== null) {
+            $query->where('bucket_start', '>=', $range->from);
+        }
+
+        $sum = $query
+            ->where('bucket_start', '<=', $range->to)
+            ->sum($counter);
+
+        return $this->asFloat($sum);
     }
 
     private function reason(string $window, int $windowSize, string $unit, float $cap, float $spend): string
@@ -299,14 +304,18 @@ final class UsageLimitService
         MeteringContext $context,
         Throwable $e,
     ): void {
-        $this->logger?->error('Usage limit evaluation failed — the call proceeds', [
-            'operation'    => $operation,
-            'owner_type'   => $owner->type,
-            'owner_id'     => $owner->id,
-            'task_id'      => $context->taskId,
-            'principal_id' => $context->principalId,
-            'exception'    => $e::class,
-            'message'      => $e->getMessage(),
-        ]);
+        try {
+            $this->logger?->error('Usage limit evaluation failed', [
+                'operation'    => $operation,
+                'owner_type'   => $owner->type,
+                'owner_id'     => $owner->id,
+                'task_id'      => $context->taskId,
+                'principal_id' => $context->principalId,
+                'exception'    => $e::class,
+                'message'      => $e->getMessage(),
+            ]);
+        } catch (Throwable) {
+            // A logging failure must not skip the remaining limits.
+        }
     }
 }

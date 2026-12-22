@@ -26,6 +26,8 @@ use Illuminate\Database\Eloquent\Model;
  * @property int $input_tokens
  * @property int $output_tokens
  * @property int $cached_tokens
+ * @property int $cache_creation_tokens
+ * @property bool|null $tool_succeeded
  * @property float $credits
  * @property bool $priced Whether the price book had a row for the event.
  * @property bool $billed Whether the credits were charged to a credit pool.
@@ -56,6 +58,8 @@ final class UsageLedger extends Model
         'input_tokens',
         'output_tokens',
         'cached_tokens',
+        'cache_creation_tokens',
+        'tool_succeeded',
         'credits',
         'priced',
         'billed',
@@ -78,6 +82,8 @@ final class UsageLedger extends Model
         'input_tokens'  => 'integer',
         'output_tokens' => 'integer',
         'cached_tokens' => 'integer',
+        'cache_creation_tokens' => 'integer',
+        'tool_succeeded' => 'boolean',
         'credits'       => 'float',
         'priced'        => 'boolean',
         'billed'        => 'boolean',

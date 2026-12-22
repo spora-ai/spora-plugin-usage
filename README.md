@@ -19,12 +19,12 @@ Requires `spora-ai/spora-core` ≥ 0.33.0 — the floor the manifest declares. T
 
 - **Meters every provider call and every tool call.** The core asks the meter before a request leaves and after it returns, so a run that is stopped by a limit is a run whose tokens are still counted.
 - **Prices a model on its provider and its name**, and falls back to a row with an empty provider — so one price covers every provider that runs the same model. A tool is priced on its fully-qualified class name (the wire name changes between plugin releases, the class does not) and may be narrowed to a single operation.
-- **Shows the work that is silently free.** A model or a tool with no price row costs nothing, and nothing else in the UI would say so. `GET /api/v1/usage/unpriced` lists what has been used and is not priced — and, separately, the calls that had a price and were not billed because the principal ran them with their own configuration.
+- **Reports pricing gaps.** `GET /api/v1/usage/unpriced` lists calls without a price at the time of use and priced calls that incurred no charge because of credential ownership or unresolved attribution. Editing the price book leaves historical entries unchanged.
 - **Charges the owner.** A group-shared agent charges the group pool; a user's own agent charges the user pool. An interactive run is charged to the individual as well as the owner; a run the platform started (a scheduled job) is charged to the owner alone — the trigger user of a platform-started run is whoever happened to fire the housekeeping, not an attribution.
-- **Enforces limits, hard or soft.** A hard limit stops the run; a soft one is recorded and the call proceeds. A limit is a cap on one window — the last hour, day, week or month, a rolling window of N hours, or all of time — measured in credits, total tokens, output tokens, LLM calls or tool calls.
+- **Checks hard and soft limits.** A hard decision stops the run. A soft decision allows the call. Limits can apply to credits, total tokens, output tokens, model calls or tool calls over a rolling window or across all recorded time.
 - **Falls back to a default.** A principal with no limits of their own is held to the default, so nobody is left unlimited by accident. See [Default limits](#default-limits).
-- **Spends against a credit pool.** A principal with a pool is debited on every metered event and blocked when the pool runs out. Credits are abstract: there is no currency, only a number the operator hands out.
-- **Never reserves.** The cost of a call is unknown before it runs, so a run can overshoot a cap by the cost of one turn plus one tool call, and two tasks running at once can both pass the gate. A lock cannot span a provider call, so the overshoot is inherent rather than a bug.
+- **Spends against a credit pool.** An operator can assign a balance in abstract credits. A missing pool imposes no balance check. A zero or negative balance blocks paid calls and calls with unknown cost. Explicitly free calls remain subject to token and call limits.
+- **Reserves capacity for pending calls.** Concurrent checks include outstanding reservations. See [Admission and settlement](#admission-and-settlement) for expiry, conservative model estimates and limitations.
 - **Keeps the history on the principal, not on the task.** The ledger snapshots the owner, because a transferred agent's tasks are re-pointed and a ledger that followed them would move a group's March history onto its new owner.
 
 ## What is billed
@@ -34,7 +34,11 @@ Requires `spora-ai/spora-core` ≥ 0.33.0 — the floor the manifest declares. T
 The rule in one line: **a metered event is billed when the configuration that served it was the installation's, and is not billed when the principal had a configuration of their own.**
 
 - **A model** is served by one configuration row, and the row says who owns it: a principal-owned row (`is_global = false`) is that principal's own key, and the global default is the installation's.
-- **A tool** is served by the installation's `tool_configurations` row unless the principal has a `tool_user_settings` row of their own for that tool class.
+- **A tool** is exempt from billing only when the core reports that the call used the principal's credentials. A settings row alone does not establish credential ownership. If Core reports conflicting credential sources the call is recorded without a charge.
+
+Older cores lack call-time provenance. Model ownership is resolved from the agent configuration on those cores, and tool calls use the installation's price. Use a core with provenance for reliable exemptions.
+
+Cache reads use the configured cached price. Cache writes use the ordinary input price. Anthropic reports cache counters separately from input; OpenAI includes them in input. The ledger records cache writes separately and records tool success for each attempt.
 
 **The rule belongs to this plugin, not to the core.** Core's seam reports what was metered and has no opinion about who pays — another metering plugin may bill every event and be equally right. Nothing about this rule is in the core.
 
@@ -100,7 +104,28 @@ A malformed value is a **400** and a value the server reads but will not store �
 
 One setting, declared bare and rewritten by the host to `SPORA_USAGE_RETENTION_DAYS`:
 
-- `retention_days` (integer, default 90) — how long the ledger rows and the bucket rows are kept. A shorter retention keeps the tables small; a longer one keeps the history the reporting windows are drawn from.
+- `retention_days` (integer, default 90) — age of detailed ledger records eligible for explicit cleanup. The current calendar month and a two-day time-zone buffer are always retained. Aggregate buckets remain available for all-time limits.
+
+Run maintenance from the installed plugin directory, supplying the host's root directory. The default previews the deletion counts.
+
+```sh
+php scripts/retention.php /path/to/spora-host
+php scripts/retention.php /path/to/spora-host --execute
+```
+
+Execution deletes eligible ledger details and expired reservations. Active reservations and aggregate buckets are preserved. Schedule the command through your operator's maintenance tooling if recurring cleanup is desired. Deleted ledger details cannot be recovered without a backup.
+
+## Admission and settlement
+
+A preflight locks the owner rows only while it checks balances and limits. Pending calls reserve their fixed tool price or a conservative maximum based on the input context window and output allowance. Completion replaces a hold with actual consumption in one transaction. A provider exception releases the hold when Core supports cancellation. Holds expire after 15 minutes in case a worker disappears. Calls that outlive a hold or exceed the provider bounds can exceed a limit. This mechanism does not guarantee exact prepaid billing.
+
+Older Core versions without token bounds retain threshold checks for model calls. Prices and credential ownership are captured at preflight. A zero price allows a call despite an empty credit pool. Token and call limits still apply.
+
+By default, a failed read only skips the unavailable input. The meter logs the failure and continues checking readable balances, pending usage and limits for each owner. If the price book is unavailable, the meter reserves calls and known token bounds and records any admitted call as unpriced without debiting credits. An unreadable counter or reservation can leave its own cap unenforced. If the transaction itself fails, the default is to log the error and allow the call.
+
+Applications can register a stricter check with `UsageMeter::setAdmissionPolicy()`. It runs under the same owner locks, receives the context, subject and quote, and returns a decision or null. A null credit or token quote indicates an unknown cost or bound. A zero indicates that the call consumes none of that unit. When a policy is installed a failed preflight, including a price lookup error, denies the call.
+
+Run the host schema installer before restarting workers. Schema 4 adds cache writes and tool outcomes. Schema 5 adds transient holds. Stop workers and let pending calls finish before a downgrade. Keep ledger data backed up.
 
 ## Translations
 

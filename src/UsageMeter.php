@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Spora\Plugins\Usage;
 
+use Closure;
+use Illuminate\Database\Capsule\Manager as Capsule;
 use Psr\Log\LoggerInterface;
 use Spora\Metering\LlmSubject;
 use Spora\Metering\LlmUsage;
@@ -15,27 +17,24 @@ use Spora\Metering\UsageDecision;
 use Spora\Metering\UsageMeterInterface;
 use Spora\Plugins\Usage\Services\ConfigurationScope;
 use Spora\Plugins\Usage\Services\CreditService;
-use Spora\Plugins\Usage\Services\OwnerScope;
 use Spora\Plugins\Usage\Services\PriceBook;
 use Spora\Plugins\Usage\Services\UsageAttribution;
 use Spora\Plugins\Usage\Services\UsageLedger;
 use Spora\Plugins\Usage\Services\UsageLimitService;
+use Spora\Plugins\Usage\Services\UsageReservations;
+use Spora\Plugins\Usage\ValueObjects\CreditAmount;
+use Spora\Plugins\Usage\ValueObjects\LlmPrice;
+use Spora\Plugins\Usage\ValueObjects\ToolPrice;
 use Throwable;
+use WeakMap;
 
-/**
- * The plugin's implementation of the core's metering seam.
- *
- * The core already refuses to let a meter break a run, but a meter that
- * threw on every call would fill the log with failures nobody can act on.
- * This one therefore swallows its own failures and lets the call proceed.
- *
- * What is charged is the plugin's own decision: an event served by the
- * principal's own configuration is recorded but not billed, because the
- * installation does not pay for it. {@see ConfigurationScope} says which
- * is which.
- */
 final class UsageMeter implements UsageMeterInterface
 {
+    /** @var WeakMap<MeteringContext, array{LlmPrice|ToolPrice|null,?bool}> */
+    private WeakMap $prices;
+
+    private ?Closure $policy = null;
+
     public function __construct(
         private readonly UsageAttribution $attribution,
         private readonly UsageLimitService $limits,
@@ -44,143 +43,203 @@ final class UsageMeter implements UsageMeterInterface
         private readonly UsageLedger $ledger,
         private readonly ConfigurationScope $scope,
         private readonly ?LoggerInterface $logger = null,
-    ) {}
+        private readonly UsageReservations $reservations = new UsageReservations(),
+    ) {
+        $this->prices = new WeakMap();
+    }
 
     /**
-     * The strictest breach among the scopes this event is charged to.
+     * An application may add stricter checks under the same owner locks.
+     * With a policy installed a failed preflight must never authorize work.
      *
-     * A hard breach beats a soft one and, among equals, the first one found
-     * wins: the pool of a scope is checked before that scope's limits, and
-     * the principal before the individual.
+     * @param Closure(MeteringContext,MeteringSubject,array<string,int|float|null>):?UsageDecision $policy
      */
+    public function setAdmissionPolicy(Closure $policy): void
+    {
+        $this->policy = $policy;
+    }
+
     public function evaluate(MeteringContext $context, MeteringSubject $subject): ?UsageDecision
     {
         try {
-            $worst = null;
-
-            foreach ($this->attribution->scopesFor($context) as $scope) {
-                foreach ($this->breachesFor($scope, $context) as $decision) {
-                    if ($worst === null || ($decision->isHard() && !$worst->isHard())) {
-                        $worst = $decision;
-                    }
+            return Capsule::connection()->transaction(function () use ($context, $subject): ?UsageDecision {
+                $this->reservations->lock($context);
+                [$price, $billed] = $this->pricing($context, $subject);
+                $quote = $this->quote($subject, $price, $billed);
+                $decision = $this->checkOwners($context, $subject, $quote);
+                if (!$decision?->isHard() && $this->policy !== null) {
+                    $decision = ($this->policy)($context, $subject, $quote) ?? $decision;
                 }
-            }
+                if (!$decision?->isHard()) {
+                    $this->reservations->hold($context, $subject, $quote);
+                    $this->prices[$context] = [$price, $billed];
+                }
 
-            return $worst;
+                return $decision;
+            }, 3);
         } catch (Throwable $e) {
             $this->logFailure('evaluate', $context, $subject->kind(), $e);
 
+            return $this->policy === null ? null : new UsageDecision('Usage check unavailable.', scope: 'usage:unavailable');
+        }
+    }
+
+    /** @param array<string,int|float|null> $quote */
+    private function checkOwners(MeteringContext $context, MeteringSubject $subject, array $quote): ?UsageDecision
+    {
+        $worst = null;
+        foreach ($this->attribution->scopesFor($context) as $scope) {
+            $pending = $this->read($context, $subject, 'pending', fn() => $this->reservations->pending($scope)) ?? [];
+            $balance = $this->read($context, $subject, 'balance', fn() => $this->credits->balance($scope));
+            $cost = $quote['credits'];
+            if ($balance !== null && $cost !== 0.0) {
+                $available = CreditAmount::round($balance - ($pending['credits'] ?? 0));
+                if ($available <= 0 || ($cost !== null && $available < $cost)) {
+                    return new UsageDecision('Insufficient available credits.', scope: 'credits:balance');
+                }
+            }
+
+            $decision = $this->limits->evaluate($scope, $context, $quote, $pending, failOnError: $this->policy !== null);
+            if ($decision?->isHard()) {
+                return $decision;
+            }
+            $worst ??= $decision;
+        }
+
+        return $worst;
+    }
+
+    /**
+     * Keep independent limits enforceable when one input is unavailable.
+     * An application policy requires every read to succeed.
+     *
+     * @template T
+     * @param Closure(): T $read
+     * @return T|null
+     */
+    private function read(MeteringContext $context, MeteringSubject $subject, string $operation, Closure $read): mixed
+    {
+        try {
+            return $read();
+        } catch (Throwable $e) {
+            if ($this->policy !== null) {
+                throw $e;
+            }
+
+            $this->logFailure($operation, $context, $subject->kind(), $e);
             return null;
         }
     }
 
+    /** @return array{LlmPrice|ToolPrice|null,?bool} */
+    private function pricing(MeteringContext $context, MeteringSubject $subject): array
+    {
+        $price = $this->read($context, $subject, 'pricing', fn() => match (true) {
+            $subject instanceof LlmSubject => $this->priceBook->priceForLlm($subject->provider, $subject->model),
+            $subject instanceof ToolSubject => $this->priceBook->priceForTool($subject->toolClass, $subject->operation),
+            default => null,
+        });
+
+        $billed = $price === null ? false : $this->scope->installationPayer(
+            $context,
+            $subject,
+            failOnError: $this->policy !== null,
+        );
+
+        return [$price, $billed];
+    }
+
+    /** @return array<string,int|float|null> */
+    private function quote(MeteringSubject $subject, LlmPrice|ToolPrice|null $price, ?bool $billed): array
+    {
+        $llm = $subject instanceof LlmSubject;
+        $bounds = get_object_vars($subject);
+        $input = $llm ? max(0, $bounds['contextWindow'] ?? 0) : 0;
+        $output = $llm && ($bounds['maxTokens'] ?? 0) > 0 ? max(16, $bounds['maxTokens']) : 0;
+        $credits = match (true) {
+            $price === null || $billed === null => null,
+            !$billed => 0.0,
+            $price instanceof ToolPrice => CreditAmount::round($price->callPrice),
+            max($price->inputPrice, $price->cachedPrice, $price->outputPrice) === 0.0 => 0.0,
+            $input === 0 || $output === 0 => null,
+            default => CreditAmount::round($input * max($price->inputPrice, $price->cachedPrice) + $output * $price->outputPrice),
+        };
+
+        return [
+            // Older cores supply no bounds. Still check exhausted caps for LLM calls.
+            'credits' => $credits,
+            'total_tokens' => $llm && (!$input || !$output) ? null : $input + $output,
+            'output_tokens' => $llm && !$output ? null : $output,
+            'llm_calls' => (int) $llm, 'tool_calls' => (int) !$llm,
+        ];
+    }
+
+    public function cancelReservation(MeteringContext $context): void
+    {
+        $this->reservations->deleteHold($context);
+        $this->forgetReservation($context);
+    }
+
+    private function forgetReservation(MeteringContext $context): void
+    {
+        // A savepoint can still roll back. In that case keep the ID and quote
+        // for retries until the call context leaves both WeakMaps.
+        if (Capsule::connection()->transactionLevel() > 0) {
+            return;
+        }
+
+        $this->reservations->forget($context);
+        unset($this->prices[$context]);
+    }
+
     public function recordLlmUsage(MeteringContext $context, LlmUsage $usage): void
     {
-        try {
-            $subject = new LlmSubject($usage->provider, $usage->model);
-            $price = $this->priceBook->priceForLlm($usage->provider, $usage->model);
-
-            // A price the installation does not pay: the principal ran
-            // this with their own provider key. The event is still
-            // recorded — the tokens are a fact — but it is not charged.
-            $billed = false;
-            $credits = 0.0;
-
-            if ($price !== null) {
-                $billed = $this->scope->isInstallationScoped($context, $subject);
-
-                if ($billed) {
-                    $credits = $price->creditsFor($usage);
-                }
-            }
-
-            $this->ledger->record(
-                $context,
-                $subject,
-                $usage,
-                $credits,
-                $price !== null,
-                $billed,
-                $this->attribution->scopesFor($context),
-            );
-        } catch (Throwable $e) {
-            $this->logFailure('recordLlmUsage', $context, MeteringSubject::KIND_LLM, $e);
-        }
+        // A standalone record (e.g. after a failed preflight) still has
+        // provenance on newer Core versions. Older versions omit the field.
+        $extra = array_intersect_key(get_object_vars($usage), ['llmConfigId' => true]);
+        $this->record($context, new LlmSubject($usage->provider, $usage->model, ...$extra), $usage);
     }
 
     public function recordToolUsage(MeteringContext $context, ToolUsage $usage): void
     {
-        try {
-            $subject = new ToolSubject($usage->toolName, $usage->toolClass, $usage->operation);
-            $price = $this->priceBook->priceForTool($usage->toolClass, $usage->operation);
-
-            $billed = false;
-            $credits = 0.0;
-
-            if ($price !== null) {
-                $billed = $this->scope->isInstallationScoped($context, $subject);
-
-                if ($billed) {
-                    $credits = $price->creditsFor($usage);
-                }
-            }
-
-            $this->ledger->record(
-                $context,
-                $subject,
-                $usage,
-                $credits,
-                $price !== null,
-                $billed,
-                $this->attribution->scopesFor($context),
-            );
-        } catch (Throwable $e) {
-            $this->logFailure('recordToolUsage', $context, MeteringSubject::KIND_TOOL, $e);
-        }
+        $extra = array_intersect_key(get_object_vars($usage), ['credentialSource' => true]);
+        $this->record($context, new ToolSubject($usage->toolName, $usage->toolClass, $usage->operation, ...$extra), $usage);
     }
 
-    /**
-     * The breaches of one owner scope.
-     *
-     * @return list<UsageDecision>
-     */
-    private function breachesFor(OwnerScope $scope, MeteringContext $context): array
+    private function record(MeteringContext $context, MeteringSubject $subject, LlmUsage|ToolUsage $usage): void
     {
-        $breaches = [];
+        try {
+            [$price, $billed] = $this->prices[$context] ?? $this->pricing($context, $subject);
+            $credits = match (true) {
+                !$billed => 0.0,
+                $price instanceof LlmPrice && $usage instanceof LlmUsage => $price->creditsFor($usage),
+                $price instanceof ToolPrice && $usage instanceof ToolUsage => $price->creditsFor($usage),
+                default => 0.0,
+            };
 
-        $balance = $this->credits->balance($scope);
-
-        if ($balance !== null && round($balance, 8) <= 0.0) {
-            $breaches[] = new UsageDecision(
-                reason: sprintf(
-                    'Credit pool exhausted: the %s pool of %d has a balance of %s.',
-                    $scope->type,
-                    $scope->id,
-                    $balance,
-                ),
-                mode: UsageDecision::MODE_HARD,
-                scope: 'credits:balance',
-            );
+            Capsule::connection()->transaction(function () use ($context, $subject, $usage, $credits, $price, $billed): void {
+                $this->reservations->lock($context);
+                $this->ledger->record($context, $subject, $usage, $credits, $price !== null, $billed === true, $this->attribution->scopesFor($context));
+                $this->reservations->deleteHold($context);
+            }, 3);
+            $this->forgetReservation($context);
+        } catch (Throwable $e) {
+            $this->logFailure('record', $context, $subject->kind(), $e);
         }
-
-        $decision = $this->limits->evaluate($scope, $context);
-
-        if ($decision !== null) {
-            $breaches[] = $decision;
-        }
-
-        return $breaches;
     }
 
     private function logFailure(string $operation, MeteringContext $context, string $kind, Throwable $e): void
     {
-        $this->logger?->error('Usage meter failed — the call proceeds', [
-            'operation'    => $operation,
-            'kind'         => $kind,
-            'task_id'      => $context->taskId,
-            'principal_id' => $context->principalId,
-            'exception'    => $e::class,
-            'message'      => $e->getMessage(),
-        ]);
+        try {
+            $this->logger?->error('Usage meter failed', [
+                'operation' => $operation,
+                'kind' => $kind,
+                'task_id' => $context->taskId,
+                'principal_id' => $context->principalId,
+                'exception' => $e::class,
+            ]);
+        } catch (Throwable) {
+            // Core treats a thrown meter exception as permission to proceed.
+        }
     }
 }

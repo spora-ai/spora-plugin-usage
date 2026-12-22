@@ -34,8 +34,8 @@ final class UsageSettingsProvider implements PluginSettingsProviderInterface
                 default: 90,
                 group: 'plugin:usage',
                 section: 'plugins',
-                description: 'How long the ledger rows and the bucket rows are kept. A shorter retention keeps the '
-                    . 'tables small; a longer one keeps the history the reporting windows are drawn from.',
+                description: 'Days to keep detailed ledger rows when the retention script runs. The current month '
+                    . 'with a two-day time-zone buffer and aggregate buckets are always kept.',
                 min: 1,
             ),
         ];
