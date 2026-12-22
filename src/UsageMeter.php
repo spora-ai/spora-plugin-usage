@@ -182,6 +182,12 @@ final class UsageMeter implements UsageMeterInterface
 
     private function forgetReservation(MeteringContext $context): void
     {
+        // A savepoint can still roll back. In that case keep the ID and quote
+        // for retries until the call context leaves both WeakMaps.
+        if (Capsule::connection()->transactionLevel() > 0) {
+            return;
+        }
+
         $this->reservations->forget($context);
         unset($this->prices[$context]);
     }

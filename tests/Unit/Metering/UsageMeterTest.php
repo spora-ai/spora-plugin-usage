@@ -579,3 +579,18 @@ it('can cancel a reservation after settlement rolls back following its deletion'
     $meter->cancelReservation($context);
     expect(Capsule::table('usage_reservations')->count())->toBe(0);
 });
+
+it('can cancel a hold restored by an outer transaction rollback', function (): void {
+    $context = UsageFixtures::context(createUserPrincipal(UsageFixtures::createUser()));
+    $meter = usageMeter();
+    $meter->evaluate($context, new ToolSubject('example', 'Example', null));
+    $connection = Capsule::connection();
+    $connection->beginTransaction();
+    $meter->recordToolUsage($context, new ToolUsage('example', 'Example', null, false));
+    expect(Capsule::table('usage_reservations')->count())->toBe(0);
+    $connection->rollBack();
+    expect(Capsule::table('usage_reservations')->count())->toBe(1);
+
+    $meter->cancelReservation($context);
+    expect(Capsule::table('usage_reservations')->count())->toBe(0);
+});
