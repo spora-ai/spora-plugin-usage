@@ -3,6 +3,8 @@
 declare(strict_types=1);
 
 use Illuminate\Database\Capsule\Manager as Capsule;
+use Illuminate\Database\Events\TransactionCommitting;
+use Illuminate\Events\Dispatcher;
 use Psr\Log\LoggerInterface;
 use Spora\Drivers\ValueObjects\Usage;
 use Spora\Metering\LlmSubject;
@@ -418,6 +420,47 @@ it('fails closed on a pricing outage when an admission policy is installed', fun
         ->toBe('usage:unavailable');
 });
 
+it('handles an unreadable payer during admission and settlement', function (bool $strict): void {
+    $userId = UsageFixtures::createUser();
+    $id = createUserPrincipal($userId);
+    $agentId = createAgentWithPrincipal($userId);
+    UsageFixtures::seedLlmConfiguration('Installation', isGlobal: true);
+    Capsule::table('usage_prices')->insert([
+        'kind' => 'model', 'provider' => 'example', 'key' => 'm', 'operation' => '',
+        'input_price' => 0.001, 'output_price' => 0.002, 'cached_price' => 0, 'call_price' => 0,
+    ]);
+    Capsule::connection()->statement('ALTER TABLE agents RENAME TO unavailable_agents');
+
+    $meter = usageMeter();
+    $called = false;
+    if ($strict) {
+        $meter->setAdmissionPolicy(static function () use (&$called) {
+            $called = true;
+
+            return null;
+        });
+    }
+    $context = UsageFixtures::context($id, agentId: $agentId);
+    $decision = $meter->evaluate($context, new LlmSubject('example', 'm'));
+
+    if ($strict) {
+        expect($decision?->scope)->toBe('usage:unavailable')
+            ->and($called)->toBeFalse()
+            ->and(Capsule::table('usage_reservations')->count())->toBe(0);
+
+        return;
+    }
+
+    expect($decision)->toBeNull();
+    $meter->recordLlmUsage($context, new LlmUsage(new Usage(inputTokens: 1000, outputTokens: 500), 'example', 'm'));
+
+    expect(Capsule::table('usage_reservations')->count())->toBe(0)
+        ->and(Capsule::table('usage_ledger')->count())->toBe(1)
+        ->and((int) Capsule::table('usage_ledger')->value('priced'))->toBe(1)
+        ->and((int) Capsule::table('usage_ledger')->value('billed'))->toBe(0)
+        ->and(UsageFixtures::floatValue(Capsule::table('usage_ledger')->value('credits')))->toBe(0.0);
+})->with([true, false]);
+
 it('keeps hard limits in force even if logging a pricing outage fails', function (): void {
     $id = createUserPrincipal(UsageFixtures::createUser());
     UsageFixtures::seedLimit('principal', $id, 'day', 1, 'llm_calls', 0);
@@ -497,4 +540,42 @@ it('settles an unpriced call during a pricing outage', function (): void {
         ->and((int) Capsule::table('usage_buckets')->value('tool_calls'))->toBe(1)
         ->and(usageMeter()->evaluate(UsageFixtures::context($id), new ToolSubject('example', 'Example', null))?->scope)
         ->toBe('day:tool_calls');
+});
+
+it('can cancel a reservation after settlement rolls back following its deletion', function (): void {
+    $id = createUserPrincipal(UsageFixtures::createUser());
+    $context = UsageFixtures::context($id);
+    $meter = usageMeter();
+
+    expect($meter->evaluate($context, new ToolSubject('example', 'Example', null)))->toBeNull()
+        ->and(Capsule::table('usage_reservations')->count())->toBe(1);
+
+    $connection = Capsule::connection();
+    // Close the fixture transaction so settlement commits the isolated SQLite database.
+    $connection->commit();
+    $originalDispatcher = $connection->getEventDispatcher();
+    $dispatcher = new Dispatcher();
+    $deleted = false;
+    $dispatcher->listen(TransactionCommitting::class, function (TransactionCommitting $event) use (&$deleted): void {
+        $deleted = $event->connection->table('usage_reservations')->count() === 0;
+        $event->connection->getPdo()->rollBack();
+        throw new RuntimeException('Simulated settlement commit failure');
+    });
+    $connection->setEventDispatcher($dispatcher);
+    try {
+        $meter->recordToolUsage($context, new ToolUsage('example', 'Example', null, false));
+    } finally {
+        if ($originalDispatcher !== null) {
+            $connection->setEventDispatcher($originalDispatcher);
+        } else {
+            $connection->unsetEventDispatcher();
+        }
+    }
+
+    expect($deleted)->toBeTrue()
+        ->and(Capsule::table('usage_reservations')->count())->toBe(1)
+        ->and(Capsule::table('usage_ledger')->count())->toBe(0);
+
+    $meter->cancelReservation($context);
+    expect(Capsule::table('usage_reservations')->count())->toBe(0);
 });

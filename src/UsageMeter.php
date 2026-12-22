@@ -140,7 +140,13 @@ final class UsageMeter implements UsageMeterInterface
             default => null,
         });
 
-        return [$price, $price === null ? false : $this->scope->installationPayer($context, $subject)];
+        $billed = $price === null ? false : $this->scope->installationPayer(
+            $context,
+            $subject,
+            failOnError: $this->policy !== null,
+        );
+
+        return [$price, $billed];
     }
 
     /** @return array<string,int|float|null> */
@@ -170,7 +176,13 @@ final class UsageMeter implements UsageMeterInterface
 
     public function cancelReservation(MeteringContext $context): void
     {
-        $this->reservations->release($context);
+        $this->reservations->deleteHold($context);
+        $this->forgetReservation($context);
+    }
+
+    private function forgetReservation(MeteringContext $context): void
+    {
+        $this->reservations->forget($context);
         unset($this->prices[$context]);
     }
 
@@ -202,9 +214,9 @@ final class UsageMeter implements UsageMeterInterface
             Capsule::connection()->transaction(function () use ($context, $subject, $usage, $credits, $price, $billed): void {
                 $this->reservations->lock($context);
                 $this->ledger->record($context, $subject, $usage, $credits, $price !== null, $billed === true, $this->attribution->scopesFor($context));
-                $this->reservations->release($context);
+                $this->reservations->deleteHold($context);
             }, 3);
-            unset($this->prices[$context]);
+            $this->forgetReservation($context);
         } catch (Throwable $e) {
             $this->logFailure('record', $context, $subject->kind(), $e);
         }

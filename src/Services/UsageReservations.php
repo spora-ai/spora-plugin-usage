@@ -68,11 +68,16 @@ final class UsageReservations
         $this->pending[$context] = $id;
     }
 
-    public function release(MeteringContext $context): void
+    /** Keep the ID available if the settlement rolls back and has to retry. */
+    public function deleteHold(MeteringContext $context): void
     {
         if (isset($this->pending[$context])) {
             Capsule::table('usage_reservations')->where('id', $this->pending[$context])->delete();
-            unset($this->pending[$context]);
         }
+    }
+
+    public function forget(MeteringContext $context): void
+    {
+        unset($this->pending[$context]);
     }
 }

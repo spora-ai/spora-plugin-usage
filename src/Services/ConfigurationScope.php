@@ -43,7 +43,7 @@ final class ConfigurationScope
     }
 
     /** Null denotes missing or conflicting evidence about who paid. */
-    public function installationPayer(MeteringContext $context, MeteringSubject $subject): ?bool
+    public function installationPayer(MeteringContext $context, MeteringSubject $subject, bool $failOnError = false): ?bool
     {
         try {
             return match (true) {
@@ -52,6 +52,9 @@ final class ConfigurationScope
                 default => true,
             };
         } catch (Throwable $e) {
+            if ($failOnError) {
+                throw $e;
+            }
             $this->logger?->warning(
                 'The configuration scope could not be resolved — the event is recorded but not billed',
                 [
