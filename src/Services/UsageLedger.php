@@ -16,6 +16,7 @@ use Spora\Plugins\Usage\Models\UsageBucket;
 use Spora\Plugins\Usage\Models\UsageCredit;
 use Spora\Plugins\Usage\Models\UsageLedger as LedgerRow;
 use Spora\Plugins\Usage\ValueObjects\CreditAmount;
+use Spora\Plugins\Usage\ValueObjects\SpeechSettlement;
 
 /**
  * The writer of the metering record.
@@ -77,12 +78,7 @@ final class UsageLedger
     public function recordSpeech(
         MeteringContext $context,
         SpeechSubject $subject,
-        ?float $durationMs,
-        float $credits,
-        bool $priced,
-        bool $billed,
-        array $scopes,
-        string $idempotencyKey,
+        SpeechSettlement $settlement,
     ): void {
         $occurredAt = new DateTimeImmutable();
         LedgerRow::create([
@@ -91,15 +87,15 @@ final class UsageLedger
             'user_id' => $context->isSystemRun ? null : $context->triggerUserId,
             'kind' => 'speech', 'provider' => $subject->provider, 'model' => $subject->model,
             'input_tokens' => 0, 'output_tokens' => 0, 'cached_tokens' => 0,
-            'cache_creation_tokens' => 0, 'credits' => CreditAmount::round($credits),
-            'priced' => $priced, 'billed' => $billed, 'task_id' => $context->taskId,
+            'cache_creation_tokens' => 0, 'credits' => CreditAmount::round($settlement->credits),
+            'priced' => $settlement->priced, 'billed' => $settlement->billed, 'task_id' => $context->taskId,
             'agent_id' => $context->agentId, 'occurred_at' => $occurredAt, 'source' => 'live',
-            'audio_duration_ms' => $durationMs === null ? null : (int) round($durationMs),
-            'speech_idempotency_key' => $idempotencyKey,
+            'audio_duration_ms' => $settlement->durationMs === null ? null : (int) round($settlement->durationMs),
+            'speech_idempotency_key' => $settlement->idempotencyKey,
         ]);
-        foreach ($scopes as $scope) {
-            $this->addToBucket($scope, null, $credits, $occurredAt);
-            $this->debitCredits($scope, $credits);
+        foreach ($settlement->scopes as $scope) {
+            $this->addToBucket($scope, null, $settlement->credits, $occurredAt);
+            $this->debitCredits($scope, $settlement->credits);
         }
     }
 

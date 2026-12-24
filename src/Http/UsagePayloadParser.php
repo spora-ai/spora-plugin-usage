@@ -4,8 +4,6 @@ declare(strict_types=1);
 
 namespace Spora\Plugins\Usage\Http;
 
-use JsonException;
-use Spora\Http\JsonControllerHelpers;
 use Spora\Plugins\Usage\Http\Exceptions\UsagePayloadException;
 use Spora\Plugins\Usage\Models\UsageDefaultLimit;
 use Spora\Plugins\Usage\Models\UsageLimit;
@@ -29,9 +27,12 @@ use Symfony\Component\HttpFoundation\Response;
  */
 final class UsagePayloadParser
 {
-    use JsonControllerHelpers;
+    private readonly UsageRequestBody $requestBody;
 
-    private const ERR_INVALID_JSON = 'Request body must be valid JSON.';
+    public function __construct()
+    {
+        $this->requestBody = new UsageRequestBody();
+    }
 
     private const LIMIT_UNITS = [
         UsageLimit::UNIT_CREDITS,
@@ -61,7 +62,7 @@ final class UsagePayloadParser
      */
     public function parseLimits(Request $request): array
     {
-        $rows = $this->body($request)['limits'] ?? null;
+        $rows = $this->requestBody->read($request)['limits'] ?? null;
         if (!is_array($rows) || !array_is_list($rows)) {
             throw new UsagePayloadException('BAD_REQUEST', 'limits must be an array.', Response::HTTP_BAD_REQUEST);
         }
@@ -79,7 +80,7 @@ final class UsagePayloadParser
      */
     public function parseDefaultLimits(Request $request): array
     {
-        $defaults = $this->body($request)['defaults'] ?? null;
+        $defaults = $this->requestBody->read($request)['defaults'] ?? null;
         if (!is_array($defaults)) {
             throw new UsagePayloadException('BAD_REQUEST', 'defaults must be an object.', Response::HTTP_BAD_REQUEST);
         }
@@ -148,7 +149,7 @@ final class UsagePayloadParser
      */
     public function parseGrant(Request $request): array
     {
-        $body = $this->body($request);
+        $body = $this->requestBody->read($request);
 
         $amount = $body['amount'] ?? null;
         if (!is_int($amount) && !is_float($amount)) {
@@ -178,7 +179,7 @@ final class UsagePayloadParser
      */
     public function parsePrices(Request $request): array
     {
-        $rows = $this->body($request)['prices'] ?? null;
+        $rows = $this->requestBody->read($request)['prices'] ?? null;
         return $this->parsePriceRows($rows);
     }
 
@@ -190,7 +191,7 @@ final class UsagePayloadParser
      */
     public function parsePriceReplacement(Request $request): array
     {
-        $body = $this->body($request);
+        $body = $this->requestBody->read($request);
         $replaceSpeech = $body['replace_speech'] ?? false;
         if (!is_bool($replaceSpeech)) {
             throw new UsagePayloadException('BAD_REQUEST', 'replace_speech must be a boolean.', Response::HTTP_BAD_REQUEST);
@@ -598,21 +599,4 @@ final class UsagePayloadParser
         return $amounts;
     }
 
-    /**
-     * The body of the request, read the way the API reads one.
-     *
-     * A body that is not JSON is refused here, before a field of it is
-     * read: the refusal is the same one the API gives for a body it cannot
-     * decode, whichever route asked for it.
-     *
-     * @return array<string, mixed>
-     */
-    private function body(Request $request): array
-    {
-        try {
-            return $this->decodeJson($request);
-        } catch (JsonException) {
-            throw new UsagePayloadException('INVALID_JSON', self::ERR_INVALID_JSON, Response::HTTP_BAD_REQUEST);
-        }
-    }
 }

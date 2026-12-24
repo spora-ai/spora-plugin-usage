@@ -25,6 +25,7 @@ use Spora\Plugins\Usage\Services\UsageLimitService;
 use Spora\Plugins\Usage\Services\UsageReservations;
 use Spora\Plugins\Usage\ValueObjects\CreditAmount;
 use Spora\Plugins\Usage\ValueObjects\LlmPrice;
+use Spora\Plugins\Usage\ValueObjects\SpeechSettlement;
 use Spora\Plugins\Usage\ValueObjects\ToolPrice;
 use Throwable;
 use WeakMap;
@@ -121,44 +122,10 @@ final class UsageMeter implements UsageMeterInterface
     public function settleSpeech(MeteringContext $context, SpeechSubject $subject, Closure $persistTranscript): ?UsageDecision
     {
         try {
-            return Capsule::connection()->transaction(function () use ($context, $subject, $persistTranscript): ?UsageDecision {
-                $this->reservations->lock($context);
-                // The exact amount replaces this call's provisional hold.
-                $this->reservations->deleteHold($context);
-                $price = $this->priceBook->priceForSpeech($subject->provider, $subject->model);
-                $duration = $this->speechDuration($subject);
-                $paid = $subject->installationPaid;
-                if ($paid === true && $price !== null && $price->minutePrice > 0.0 && $duration === null) {
-                    return new UsageDecision('Speech usage cannot be priced safely.', scope: 'speech:unpriced');
-                }
-                $credits = $price === null || $duration === null || $paid !== true ? 0.0 : $price->creditsFor($duration);
-                $key = hash('sha256', serialize([
-                    $context->principalId, $subject->mediaId, $subject->provider, $subject->model, $subject->language, $paid,
-                ]));
-                if (!Capsule::table('usage_ledger')->where('speech_idempotency_key', $key)->exists()) {
-                    $quote = ['credits' => $credits, 'total_tokens' => 0, 'output_tokens' => 0,
-                        'llm_calls' => 0, 'tool_calls' => 0, 'speech_priced' => (int) ($price !== null)];
-                    $decision = $this->checkOwners($context, $subject, $quote);
-                    if (!$decision?->isHard() && $this->policy !== null) {
-                        $decision = ($this->policy)($context, $subject, $quote) ?? $decision;
-                    }
-                    if ($decision?->isHard()) {
-                        return $decision;
-                    }
-                    $this->ledger->recordSpeech(
-                        $context,
-                        $subject,
-                        $duration,
-                        $credits,
-                        $price !== null,
-                        $paid === true,
-                        $this->attribution->scopesFor($context),
-                        $key,
-                    );
-                }
-                $persistTranscript();
-                return null;
-            }, 3);
+            return Capsule::connection()->transaction(
+                fn(): ?UsageDecision => $this->settleSpeechInTransaction($context, $subject, $persistTranscript),
+                3,
+            );
         } catch (Throwable $e) {
             $this->logFailure('settle_speech', $context, 'speech', $e);
             // The transaction may have rolled back after restoring the hold.
@@ -175,6 +142,69 @@ final class UsageMeter implements UsageMeterInterface
         } finally {
             $this->forgetReservation($context);
         }
+    }
+
+    private function settleSpeechInTransaction(
+        MeteringContext $context,
+        SpeechSubject $subject,
+        Closure $persistTranscript,
+    ): ?UsageDecision {
+        $this->reservations->lock($context);
+        $this->reservations->deleteHold($context);
+        $price = $this->priceBook->priceForSpeech($subject->provider, $subject->model);
+        $duration = $this->speechDuration($subject);
+        $paid = $subject->installationPaid === true;
+        if ($paid && $price !== null && $price->minutePrice > 0.0 && $duration === null) {
+            return new UsageDecision('Speech usage cannot be priced safely.', scope: 'speech:unpriced');
+        }
+
+        $credits = $price === null || $duration === null || !$paid ? 0.0 : $price->creditsFor($duration);
+        $key = $this->speechIdempotencyKey($context, $subject);
+        if (!Capsule::table('usage_ledger')->where('speech_idempotency_key', $key)->exists()) {
+            $decision = $this->checkFinalSpeechAdmission($context, $subject, $credits, $price !== null);
+            if ($decision?->isHard()) {
+                return $decision;
+            }
+            $this->ledger->recordSpeech($context, $subject, new SpeechSettlement(
+                $duration,
+                $credits,
+                $price !== null,
+                $paid,
+                $this->attribution->scopesFor($context),
+                $key,
+            ));
+        }
+
+        $persistTranscript();
+        return null;
+    }
+
+    private function checkFinalSpeechAdmission(
+        MeteringContext $context,
+        SpeechSubject $subject,
+        float $credits,
+        bool $priced,
+    ): ?UsageDecision {
+        $quote = ['credits' => $credits, 'total_tokens' => 0, 'output_tokens' => 0,
+            'llm_calls' => 0, 'tool_calls' => 0, 'speech_priced' => (int) $priced];
+        $decision = $this->checkOwners($context, $subject, $quote);
+        if (!$decision?->isHard() && $this->policy !== null) {
+            $decision = ($this->policy)($context, $subject, $quote) ?? $decision;
+        }
+
+        return $decision;
+    }
+
+    private function speechIdempotencyKey(MeteringContext $context, SpeechSubject $subject): string
+    {
+        return hash('sha256', serialize([
+            $context->principalId,
+            $subject->mediaId,
+            $subject->provider,
+            $subject->model,
+            $subject->language,
+            $subject->installationPaid,
+        ]));
     }
 
     private function speechDuration(SpeechSubject $subject): ?float
