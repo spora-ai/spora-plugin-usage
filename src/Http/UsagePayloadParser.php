@@ -549,7 +549,7 @@ final class UsagePayloadParser
         $amounts = [];
 
         foreach (self::PRICE_FIELDS as $field) {
-            $value = $row[$field] ?? 0;
+            $value = array_key_exists($field, $row) ? $row[$field] : 0;
             if ((!is_int($value) && !is_float($value)) || !is_finite((float) $value)) {
                 throw new UsagePayloadException(
                     'BAD_REQUEST',

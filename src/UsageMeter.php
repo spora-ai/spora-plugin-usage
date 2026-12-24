@@ -151,29 +151,40 @@ final class UsageMeter implements UsageMeterInterface
     ): ?UsageDecision {
         $this->reservations->lock($context);
         $this->reservations->deleteHold($context);
+        $key = $this->speechIdempotencyKey($context, $subject);
+        if (Capsule::table('usage_ledger')->where('speech_idempotency_key', $key)->exists()) {
+            $persistTranscript();
+
+            return null;
+        }
+
         $price = $this->priceBook->priceForSpeech($subject->provider, $subject->model);
         $duration = $this->speechDuration($subject);
-        $paid = $subject->installationPaid === true;
+        $installationPaid = $subject->installationPaid;
+        $paid = $installationPaid === true;
         if ($paid && $price !== null && $price->minutePrice > 0.0 && $duration === null) {
             return new UsageDecision('Speech usage cannot be priced safely.', scope: 'speech:unpriced');
         }
 
-        $credits = $price === null || $duration === null || !$paid ? 0.0 : $price->creditsFor($duration);
-        $key = $this->speechIdempotencyKey($context, $subject);
-        if (!Capsule::table('usage_ledger')->where('speech_idempotency_key', $key)->exists()) {
-            $decision = $this->checkFinalSpeechAdmission($context, $subject, $credits, $price !== null);
-            if ($decision?->isHard()) {
-                return $decision;
-            }
-            $this->ledger->recordSpeech($context, $subject, new SpeechSettlement(
-                $duration,
-                $credits,
-                $price !== null,
-                $paid,
-                $this->attribution->scopesFor($context),
-                $key,
-            ));
+        $quoteCredits = match (true) {
+            $installationPaid === false => 0.0,
+            $installationPaid === true && $price?->minutePrice === 0.0 => 0.0,
+            $price === null || $installationPaid === null || $duration === null => null,
+            default => $price->creditsFor($duration),
+        };
+        $decision = $this->checkFinalSpeechAdmission($context, $subject, $quoteCredits, $price !== null);
+        if ($decision?->isHard()) {
+            return $decision;
         }
+
+        $this->ledger->recordSpeech($context, $subject, new SpeechSettlement(
+            $duration,
+            $quoteCredits ?? 0.0,
+            $price !== null,
+            $paid,
+            $this->attribution->scopesFor($context),
+            $key,
+        ));
 
         $persistTranscript();
         return null;
@@ -182,7 +193,7 @@ final class UsageMeter implements UsageMeterInterface
     private function checkFinalSpeechAdmission(
         MeteringContext $context,
         SpeechSubject $subject,
-        float $credits,
+        ?float $credits,
         bool $priced,
     ): ?UsageDecision {
         $quote = ['credits' => $credits, 'total_tokens' => 0, 'output_tokens' => 0,

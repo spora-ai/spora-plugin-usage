@@ -284,9 +284,13 @@ it('requires an explicit finite speech minute rate and a boolean replacement mar
     $overflow = usageRefusal(fn() => $parser->parsePrices(jsonRequest('PUT', '/api/v1/usage/prices', [
         'prices' => [['kind' => 'speech', 'provider' => 'mistral', 'key' => 'voxtral-mini-latest', 'minute_price' => 1e15]],
     ])));
+    $nullRate = usageRefusal(fn() => $parser->parsePrices(jsonRequest('PUT', '/api/v1/usage/prices', [
+        'prices' => [['kind' => 'speech', 'provider' => 'mistral', 'key' => 'voxtral-mini-latest', 'minute_price' => null]],
+    ])));
 
     expect($missingRate['status'])->toBe(400)
         ->and($badMarker['status'])->toBe(400)
+        ->and($nullRate['status'])->toBe(400)
         ->and($overflow['status'])->toBe(422);
 });
 

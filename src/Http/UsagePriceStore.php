@@ -77,12 +77,10 @@ final class UsagePriceStore
                     $prices,
                     static fn(array $price): bool => $price['kind'] !== 'speech',
                 ));
-                $existingSpeech = Capsule::table(self::TABLE_PRICES)->where('kind', 'speech')->get();
+                Capsule::table(self::TABLE_PRICES)->where('kind', '!=', 'speech')->delete();
             } else {
-                $existingSpeech = [];
+                Capsule::table(self::TABLE_PRICES)->delete();
             }
-
-            Capsule::table(self::TABLE_PRICES)->delete();
 
             foreach ($prices as $price) {
                 Capsule::table(self::TABLE_PRICES)->insert([
@@ -98,19 +96,6 @@ final class UsagePriceStore
                 ]);
             }
 
-            foreach ($existingSpeech as $price) {
-                Capsule::table(self::TABLE_PRICES)->insert([
-                    'kind' => 'speech',
-                    'provider' => (string) $price->provider,
-                    'key' => (string) $price->key,
-                    'operation' => (string) $price->operation,
-                    'input_price' => CreditAmount::format((float) $price->input_price),
-                    'output_price' => CreditAmount::format((float) $price->output_price),
-                    'cached_price' => CreditAmount::format((float) $price->cached_price),
-                    'call_price' => CreditAmount::format((float) $price->call_price),
-                    'minute_price' => CreditAmount::format((float) $price->minute_price),
-                ]);
-            }
         });
     }
 
