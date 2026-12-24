@@ -429,7 +429,14 @@ final class UsagePayloadParser
     private function parsePrice(array $row, int $index): array
     {
         $kind = $this->parsePriceKind($row, $index);
-        $key = $this->parsePriceKey($row, $index);
+        $key = $this->parsePriceText($row, $index, 'key');
+        if ($key === '') {
+            throw new UsagePayloadException(
+                'INVALID_KEY',
+                "prices[{$index}].key must not be empty.",
+                Response::HTTP_UNPROCESSABLE_ENTITY,
+            );
+        }
         $provider = $this->parsePriceText($row, $index, 'provider');
         $operation = $this->parsePriceText($row, $index, 'operation');
 
@@ -476,29 +483,9 @@ final class UsagePayloadParser
     /**
      * @param array<string, mixed> $row
      */
-    private function parsePriceKey(array $row, int $index): string
-    {
-        $key = $row['key'] ?? null;
-        if (!is_string($key)) {
-            throw new UsagePayloadException('BAD_REQUEST', "prices[{$index}].key must be a string.", Response::HTTP_BAD_REQUEST);
-        }
-        if (trim($key) === '') {
-            throw new UsagePayloadException(
-                'INVALID_KEY',
-                "prices[{$index}].key must not be empty.",
-                Response::HTTP_UNPROCESSABLE_ENTITY,
-            );
-        }
-
-        return trim($key);
-    }
-
-    /**
-     * @param array<string, mixed> $row
-     */
     private function parsePriceText(array $row, int $index, string $field): string
     {
-        $value = $row[$field] ?? '';
+        $value = $row[$field] ?? ($field === 'key' ? null : '');
         if (!is_string($value)) {
             throw new UsagePayloadException(
                 'BAD_REQUEST',

@@ -310,6 +310,17 @@ it('refuses a price without a key', function (): void {
     expect($refusal)->toBe(['status' => 422, 'code' => 'INVALID_KEY']);
 });
 
+it('keeps missing and non-string price keys as bad requests', function (): void {
+    $parser = new UsagePayloadParser();
+    foreach ([[], ['key' => null], ['key' => 12]] as $keyFields) {
+        $refusal = usageRefusal(fn() => $parser->parsePrices(jsonRequest('PUT', '/api/v1/usage/prices', [
+            'prices' => [array_merge(['kind' => 'model'], $keyFields)],
+        ])));
+
+        expect($refusal)->toBe(['status' => 400, 'code' => 'BAD_REQUEST']);
+    }
+});
+
 it('refuses a tool price that names a provider', function (): void {
     // A row that carries the other half would sit in the price book and
     // never match a lookup.
