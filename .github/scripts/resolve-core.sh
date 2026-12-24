@@ -2,16 +2,10 @@
 #
 # Resolve spora-ai/spora-core for the suite.
 #
-# The plugin needs the metering seam (spora-ai/spora-core#323), and the
-# seam is not on `main` yet. Resolving `main` gives a core without
-# `app/Metering`, and every `Spora\Metering\*` class is then unknown to the
-# analyser and to the test suite — the plugin's CI cannot pass against a
-# core that does not have the interface the plugin implements.
-#
-# So the branch that carries the seam is resolved when `main` does not have
-# it. The test is on the source rather than on a version string, so the
-# fallback disappears by itself once the seam is merged: the next run
-# resolves `main` and finds it there.
+# Usage speech metering requires `SpeechSubject` from the Core speech
+# metering change. Until that change is on `main`, resolve the verified
+# feature commit below. The fallback automatically retires once the main
+# probe finds `SpeechSubject`; after that this script resolves main alone.
 #
 # The check is a shallow clone of the candidate, not the installed
 # package. A clone is not rate-limited the way the API is — and the API
@@ -21,7 +15,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 
-SEAM_BRANCH='feat/usage-metering-seam'
+SPEECH_CORE_COMMIT='bfae54a5f3c0b688e0a96b4cd534f35a458983b8'
 CORE_REPO='https://github.com/spora-ai/spora-core.git'
 
 ref=main
@@ -29,11 +23,15 @@ probe=$(mktemp -d)
 trap 'rm -rf "$probe"' EXIT
 
 if ! git clone --depth 1 --quiet --branch main "$CORE_REPO" "$probe/main" 2>/dev/null \
-    || [ ! -d "$probe/main/app/Metering" ]; then
-    ref="$SEAM_BRANCH"
+    || [ ! -f "$probe/main/app/Metering/SpeechSubject.php" ]; then
+    ref="$SPEECH_CORE_COMMIT"
 fi
 
 echo "Resolving spora-ai/spora-core at ${ref}."
 
-composer require --no-update --no-interaction "spora-ai/spora-core:dev-${ref}"
+if [ "$ref" = main ]; then
+    composer require --no-update --no-interaction 'spora-ai/spora-core:dev-main'
+else
+    composer require --no-update --no-interaction "spora-ai/spora-core:dev-main#${ref}"
+fi
 composer update spora-ai/spora-core --with-all-dependencies --no-interaction --prefer-dist
