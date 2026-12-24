@@ -210,6 +210,7 @@ final class UsageMeter implements UsageMeterInterface
     {
         return hash('sha256', serialize([
             $context->principalId,
+            $subject->operationId,
             $subject->mediaId,
             $subject->provider,
             $subject->model,
