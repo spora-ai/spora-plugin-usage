@@ -250,6 +250,19 @@ it('reads a price book', function (): void {
     ]);
 });
 
+it('keeps treating explicit null legacy model rates as zero', function (): void {
+    $parsed = (new UsagePayloadParser())->parsePrices(jsonRequest('PUT', '/api/v1/usage/prices', [
+        'prices' => [[
+            'kind' => 'model', 'provider' => 'openai_compatible', 'key' => 'gpt-priced',
+            'input_price' => null, 'output_price' => null, 'cached_price' => null, 'call_price' => null,
+        ]],
+    ]));
+
+    expect($parsed[0])->toMatchArray([
+        'input_price' => 0.0, 'output_price' => 0.0, 'cached_price' => 0.0, 'call_price' => 0.0,
+    ]);
+});
+
 it('reads exact provider and model speech minute prices', function (): void {
     $parsed = (new UsagePayloadParser())->parsePrices(jsonRequest('PUT', '/api/v1/usage/prices', [
         'prices' => [['kind' => 'speech', 'provider' => 'openai_compatible', 'key' => 'whisper-1', 'minute_price' => 0.125]],

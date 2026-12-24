@@ -95,7 +95,6 @@ final class UsagePriceStore
                     'minute_price' => CreditAmount::format((float) $price['minute_price']),
                 ]);
             }
-
         });
     }
 
