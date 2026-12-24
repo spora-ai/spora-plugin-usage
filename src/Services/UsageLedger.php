@@ -9,6 +9,7 @@ use Illuminate\Database\Capsule\Manager as Capsule;
 use Spora\Metering\LlmUsage;
 use Spora\Metering\MeteringContext;
 use Spora\Metering\MeteringSubject;
+use Spora\Metering\SpeechSubject;
 use Spora\Metering\ToolUsage;
 use Spora\Models\Principal;
 use Spora\Plugins\Usage\Models\UsageBucket;
@@ -70,6 +71,36 @@ final class UsageLedger
                 $this->debitCredits($scope, $credits);
             }
         });
+    }
+
+    /** Persist a speech event while the caller holds the owner's settlement lock. */
+    public function recordSpeech(
+        MeteringContext $context,
+        SpeechSubject $subject,
+        ?float $durationMs,
+        float $credits,
+        bool $priced,
+        bool $billed,
+        array $scopes,
+        string $idempotencyKey,
+    ): void {
+        $occurredAt = new DateTimeImmutable();
+        LedgerRow::create([
+            'principal_id' => $context->principalId,
+            'principal_type' => $this->principalType($context->principalId),
+            'user_id' => $context->isSystemRun ? null : $context->triggerUserId,
+            'kind' => 'speech', 'provider' => $subject->provider, 'model' => $subject->model,
+            'input_tokens' => 0, 'output_tokens' => 0, 'cached_tokens' => 0,
+            'cache_creation_tokens' => 0, 'credits' => CreditAmount::round($credits),
+            'priced' => $priced, 'billed' => $billed, 'task_id' => $context->taskId,
+            'agent_id' => $context->agentId, 'occurred_at' => $occurredAt, 'source' => 'live',
+            'audio_duration_ms' => $durationMs === null ? null : (int) round($durationMs),
+            'speech_idempotency_key' => $idempotencyKey,
+        ]);
+        foreach ($scopes as $scope) {
+            $this->addToBucket($scope, null, $credits, $occurredAt);
+            $this->debitCredits($scope, $credits);
+        }
     }
 
     private function writeLedgerRow(
@@ -148,7 +179,7 @@ final class UsageLedger
      */
     private function addToBucket(
         OwnerScope $scope,
-        LlmUsage|ToolUsage $usage,
+        LlmUsage|ToolUsage|null $usage,
         float $credits,
         DateTimeImmutable $occurredAt,
     ): void {
@@ -182,7 +213,7 @@ final class UsageLedger
                 'total_tokens'  => $isLlm ? $usage->totalTokens() : 0,
                 'output_tokens' => $isLlm ? $usage->outputTokens() : 0,
                 'llm_calls'     => $isLlm ? 1 : 0,
-                'tool_calls'    => $isLlm ? 0 : 1,
+                'tool_calls'    => $usage instanceof ToolUsage ? 1 : 0,
             ]);
     }
 

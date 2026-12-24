@@ -17,7 +17,7 @@ use Illuminate\Database\Eloquent\Model;
  * @property int $principal_id
  * @property string $principal_type 'user' | 'group'
  * @property int|null $user_id
- * @property string $kind 'llm' | 'tool'
+ * @property string $kind 'llm' | 'tool' | 'speech'
  * @property string|null $provider
  * @property string|null $model
  * @property string|null $tool_name
@@ -37,6 +37,8 @@ use Illuminate\Database\Eloquent\Model;
  * @property int|null $agent_id
  * @property \Carbon\Carbon $occurred_at
  * @property string $source
+ * @property int|null $audio_duration_ms
+ * @property string|null $speech_idempotency_key
  * @property \Carbon\Carbon $created_at
  * @property \Carbon\Carbon $updated_at
  */
@@ -67,6 +69,8 @@ final class UsageLedger extends Model
         'agent_id',
         'occurred_at',
         'source',
+        'audio_duration_ms',
+        'speech_idempotency_key',
     ];
 
     /**
@@ -90,5 +94,6 @@ final class UsageLedger extends Model
         'task_id'       => 'integer',
         'agent_id'      => 'integer',
         'occurred_at'   => 'datetime',
+        'audio_duration_ms' => 'integer',
     ];
 }

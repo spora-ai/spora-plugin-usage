@@ -39,14 +39,15 @@ final class UsageReservations
         $row = Capsule::table('usage_reservations')
             ->where($owner->isUser() ? 'user_id' : 'principal_id', $owner->id)
             ->where('expires_at', '>', time())
-            ->selectRaw('SUM(credits) AS credits, SUM(total_tokens) AS tokens, SUM(output_tokens) AS outputs,
-                COUNT(*) AS calls, COUNT(tool_class) AS tools')->first();
+            ->selectRaw("SUM(credits) AS credits, SUM(total_tokens) AS tokens, SUM(output_tokens) AS outputs,
+                SUM(CASE WHEN kind = 'llm' OR (kind IS NULL AND tool_class IS NULL) THEN 1 ELSE 0 END) AS llms,
+                SUM(CASE WHEN kind = 'tool' OR (kind IS NULL AND tool_class IS NOT NULL) THEN 1 ELSE 0 END) AS tools")->first();
 
         return [
             'credits' => (float) ($row->credits ?? 0),
             'total_tokens' => (int) ($row->tokens ?? 0),
             'output_tokens' => (int) ($row->outputs ?? 0),
-            'llm_calls' => (int) ($row->calls ?? 0) - (int) ($row->tools ?? 0),
+            'llm_calls' => (int) ($row->llms ?? 0),
             'tool_calls' => (int) ($row->tools ?? 0),
         ];
     }
@@ -60,6 +61,7 @@ final class UsageReservations
             'principal_id' => $context->principalId,
             'user_id' => $context->isSystemRun ? null : $context->triggerUserId,
             'tool_class' => $subject instanceof ToolSubject ? $subject->toolClass : null,
+            'kind' => $subject->kind(),
             'credits' => $quote['credits'] ?? 0,
             'total_tokens' => $quote['total_tokens'] ?? 0,
             'output_tokens' => $quote['output_tokens'] ?? 0,

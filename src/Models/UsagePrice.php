@@ -14,7 +14,7 @@ use Illuminate\Database\Eloquent\Model;
  * rows for the same model coexist.
  *
  * @property int $id
- * @property string $kind 'model' | 'tool'
+ * @property string $kind 'model' | 'tool' | 'speech'
  * @property string $provider The driver's protocol name; '' means any provider.
  * @property string $key The model name, or the tool's fully-qualified class name.
  * @property string $operation The tool operation; '' means any operation.
@@ -22,6 +22,7 @@ use Illuminate\Database\Eloquent\Model;
  * @property float $output_price
  * @property float $cached_price
  * @property float $call_price
+ * @property float $minute_price
  * @property \Carbon\Carbon $created_at
  * @property \Carbon\Carbon $updated_at
  */
@@ -31,6 +32,7 @@ final class UsagePrice extends Model
 
     public const KIND_MODEL = 'model';
     public const KIND_TOOL = 'tool';
+    public const KIND_SPEECH = 'speech';
 
     /** @var list<string> */
     protected $fillable = [
@@ -42,6 +44,7 @@ final class UsagePrice extends Model
         'output_price',
         'cached_price',
         'call_price',
+        'minute_price',
     ];
 
     /** @var array<string, string> */
@@ -50,5 +53,6 @@ final class UsagePrice extends Model
         'output_price' => 'float',
         'cached_price' => 'float',
         'call_price'   => 'float',
+        'minute_price' => 'float',
     ];
 }

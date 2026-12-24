@@ -635,6 +635,57 @@ it('replaces the price book with the given rows', function (): void {
     expect((float) $rows->first()->input_price)->toEqual(0.25);
 });
 
+it('round trips speech price rows without changing the model and tool row shape', function (): void {
+    [$router, $auth, $csrf] = usageApi();
+    $adminId = bootAuth($auth, 'speech-prices@example.com');
+    $auth->grantRole($adminId, Role::ADMIN);
+
+    $response = usagePut($router, $csrf, '/api/v1/usage/prices', [
+        'replace_speech' => true,
+        'prices' => [
+            ['kind' => 'model', 'provider' => 'openai_compatible', 'key' => 'gpt-priced', 'input_price' => 0.1],
+            ['kind' => 'speech', 'provider' => 'mistral', 'key' => 'voxtral-mini-latest', 'minute_price' => 0.24],
+        ],
+    ]);
+
+    expect($response->getStatusCode())->toBe(200);
+    $prices = usageBody($response)['data']['prices'];
+    expect($prices[0])->not->toHaveKey('minute_price')
+        ->and($prices[1]['kind'])->toBe('speech')
+        ->and($prices[1]['minute_price'])->toBe(0.24);
+});
+
+it('preserves speech prices for legacy replacements and allows explicit speech deletion', function (): void {
+    [$router, $auth, $csrf] = usageApi();
+    $adminId = bootAuth($auth, 'speech-preserve@example.com');
+    $auth->grantRole($adminId, Role::ADMIN);
+
+    usagePut($router, $csrf, '/api/v1/usage/prices', [
+        'replace_speech' => true,
+        'prices' => [
+            ['kind' => 'model', 'provider' => 'openai_compatible', 'key' => 'gpt-priced', 'input_price' => 0.1],
+            ['kind' => 'speech', 'provider' => 'mistral', 'key' => 'voxtral-mini-latest', 'minute_price' => 0.24],
+        ],
+    ]);
+
+    // Older v0.1.2 clients send a whole book without a replacement marker.
+    $preserved = usagePut($router, $csrf, '/api/v1/usage/prices', [
+        'prices' => [['kind' => 'model', 'provider' => 'openai_compatible', 'key' => 'gpt-priced', 'input_price' => 0.2]],
+    ]);
+    $speechRows = array_values(array_filter(
+        usageBody($preserved)['data']['prices'],
+        static fn(array $price): bool => $price['kind'] === 'speech',
+    ));
+    expect($speechRows)->toHaveCount(1)
+        ->and($speechRows[0]['minute_price'])->toBe(0.24);
+
+    $deleted = usagePut($router, $csrf, '/api/v1/usage/prices', [
+        'replace_speech' => true,
+        'prices' => [['kind' => 'model', 'provider' => 'openai_compatible', 'key' => 'gpt-priced', 'input_price' => 0.2]],
+    ]);
+    expect(array_column(usageBody($deleted)['data']['prices'], 'kind'))->not->toContain('speech');
+});
+
 it('refuses a limit whose window is not a window', function (): void {
     // A malformed value is a 400; a value the server reads and will not
     // store is a 422. A window outside the vocabulary is the second kind.

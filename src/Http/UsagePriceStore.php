@@ -42,16 +42,23 @@ final class UsagePriceStore
             ->orderBy('operation')
             ->get();
 
-        return array_map(static fn(object $row): array => [
-            'kind' => (string) $row->kind,
-            'provider' => (string) $row->provider,
-            'key' => (string) $row->key,
-            'operation' => (string) $row->operation,
-            'input_price' => CreditAmount::round((float) $row->input_price),
-            'output_price' => CreditAmount::round((float) $row->output_price),
-            'cached_price' => CreditAmount::round((float) $row->cached_price),
-            'call_price' => CreditAmount::round((float) $row->call_price),
-        ], $rows->all());
+        return array_map(static function (object $row): array {
+            $price = [
+                'kind' => (string) $row->kind,
+                'provider' => (string) $row->provider,
+                'key' => (string) $row->key,
+                'operation' => (string) $row->operation,
+                'input_price' => CreditAmount::round((float) $row->input_price),
+                'output_price' => CreditAmount::round((float) $row->output_price),
+                'cached_price' => CreditAmount::round((float) $row->cached_price),
+                'call_price' => CreditAmount::round((float) $row->call_price),
+            ];
+            if ($row->kind === 'speech') {
+                $price['minute_price'] = CreditAmount::round((float) $row->minute_price);
+            }
+
+            return $price;
+        }, $rows->all());
     }
 
     /**
@@ -59,9 +66,22 @@ final class UsagePriceStore
      *
      * @param list<array<string, mixed>> $prices
      */
-    public function replacePrices(array $prices): void
+    public function replacePrices(array $prices, bool $replaceSpeech = false): void
     {
-        Capsule::connection()->transaction(function () use ($prices): void {
+        Capsule::connection()->transaction(function () use ($prices, $replaceSpeech): void {
+            // Legacy clients send a full book containing only model/tool
+            // kinds. Keep server-owned speech rows unless a current client
+            // explicitly opts into replacing the speech set.
+            if (!$replaceSpeech) {
+                $prices = array_values(array_filter(
+                    $prices,
+                    static fn(array $price): bool => $price['kind'] !== 'speech',
+                ));
+                $existingSpeech = Capsule::table(self::TABLE_PRICES)->where('kind', 'speech')->get();
+            } else {
+                $existingSpeech = [];
+            }
+
             Capsule::table(self::TABLE_PRICES)->delete();
 
             foreach ($prices as $price) {
@@ -74,6 +94,21 @@ final class UsagePriceStore
                     'output_price' => CreditAmount::format((float) $price['output_price']),
                     'cached_price' => CreditAmount::format((float) $price['cached_price']),
                     'call_price' => CreditAmount::format((float) $price['call_price']),
+                    'minute_price' => CreditAmount::format((float) $price['minute_price']),
+                ]);
+            }
+
+            foreach ($existingSpeech as $price) {
+                Capsule::table(self::TABLE_PRICES)->insert([
+                    'kind' => 'speech',
+                    'provider' => (string) $price->provider,
+                    'key' => (string) $price->key,
+                    'operation' => (string) $price->operation,
+                    'input_price' => CreditAmount::format((float) $price->input_price),
+                    'output_price' => CreditAmount::format((float) $price->output_price),
+                    'cached_price' => CreditAmount::format((float) $price->cached_price),
+                    'call_price' => CreditAmount::format((float) $price->call_price),
+                    'minute_price' => CreditAmount::format((float) $price->minute_price),
                 ]);
             }
         });
@@ -97,9 +132,11 @@ final class UsagePriceStore
      *
      * @return array{
      *     models: list<array{provider: string, model: string, calls: int}>,
+     *     speech: list<array{provider: string, model: string, calls: int}>,
      *     tools: list<array{tool_class: string, tool_name: string, calls: int}>,
      *     not_billed: array{
      *         models: list<array{provider: string, model: string, calls: int, tokens: int}>,
+     *         speech: list<array{provider: string, model: string, calls: int}>,
      *         tools: list<array{tool_class: string, tool_name: string, calls: int}>
      *     }
      * }
@@ -108,9 +145,11 @@ final class UsagePriceStore
     {
         return [
             'models' => $this->unpricedModels(),
+            'speech' => $this->unpricedSpeech(),
             'tools' => $this->unpricedTools(),
             'not_billed' => [
                 'models' => $this->notBilledModels(),
+                'speech' => $this->notBilledSpeech(),
                 'tools' => $this->notBilledTools(),
             ],
         ];
@@ -126,6 +165,7 @@ final class UsagePriceStore
         $rows = Capsule::table(self::TABLE_LEDGER)
             ->where('priced', false)
             ->where('kind', '!=', 'tool')
+            ->where('kind', '!=', 'speech')
             ->select(['provider', 'model'])
             ->selectRaw(self::COUNT_CALLS)
             ->groupBy('provider', 'model')
@@ -170,6 +210,32 @@ final class UsagePriceStore
         return $tools;
     }
 
+    /** @return list<array{provider: string, model: string, calls: int}> */
+    private function unpricedSpeech(): array
+    {
+        return $this->speechRows(true);
+    }
+
+    /** @return list<array{provider: string, model: string, calls: int}> */
+    private function notBilledSpeech(): array
+    {
+        return $this->speechRows(false);
+    }
+
+    /** @return list<array{provider: string, model: string, calls: int}> */
+    private function speechRows(bool $unpriced): array
+    {
+        $query = Capsule::table(self::TABLE_LEDGER)->where('kind', 'speech');
+        $unpriced ? $query->where('priced', false) : $query->where('billed', false)->where('priced', true);
+        $rows = $query->select(['provider', 'model'])->selectRaw(self::COUNT_CALLS)->groupBy('provider', 'model')->get();
+
+        return array_map(static fn(object $row): array => [
+            'provider' => (string) ($row->provider ?? ''),
+            'model' => (string) ($row->model ?? ''),
+            'calls' => (int) ($row->calls ?? 0),
+        ], $rows->all());
+    }
+
     /**
      * The models that had a price and were not charged.
      *
@@ -185,6 +251,7 @@ final class UsagePriceStore
             ->where('billed', false)
             ->where('priced', true)
             ->where('kind', '!=', 'tool')
+            ->where('kind', '!=', 'speech')
             ->select(['provider', 'model'])
             ->selectRaw(self::COUNT_CALLS)
             ->selectRaw('sum(input_tokens + output_tokens) as tokens')

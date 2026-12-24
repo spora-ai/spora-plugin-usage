@@ -52,9 +52,9 @@ final class UsagePayloadParser
         WindowCalculator::WINDOW_TOTAL,
     ];
 
-    private const PRICE_KINDS = [UsagePrice::KIND_MODEL, UsagePrice::KIND_TOOL];
+    private const PRICE_KINDS = [UsagePrice::KIND_MODEL, UsagePrice::KIND_TOOL, UsagePrice::KIND_SPEECH];
 
-    private const PRICE_FIELDS = ['input_price', 'output_price', 'cached_price', 'call_price'];
+    private const PRICE_FIELDS = ['input_price', 'output_price', 'cached_price', 'call_price', 'minute_price'];
 
     /**
      * @return list<array{window: string, window_size: int, unit: string, cap: float|int, mode: string, enabled: bool}>
@@ -179,6 +179,32 @@ final class UsagePayloadParser
     public function parsePrices(Request $request): array
     {
         $rows = $this->body($request)['prices'] ?? null;
+        return $this->parsePriceRows($rows);
+    }
+
+    /**
+     * Parse a price book replacement while distinguishing a new client's
+     * explicit speech replacement from a legacy whole-book save.
+     *
+     * @return array{prices: list<array<string, mixed>>, replace_speech: bool}
+     */
+    public function parsePriceReplacement(Request $request): array
+    {
+        $body = $this->body($request);
+        $replaceSpeech = $body['replace_speech'] ?? false;
+        if (!is_bool($replaceSpeech)) {
+            throw new UsagePayloadException('BAD_REQUEST', 'replace_speech must be a boolean.', Response::HTTP_BAD_REQUEST);
+        }
+
+        return [
+            'prices' => $this->parsePriceRows($body['prices'] ?? null),
+            'replace_speech' => $replaceSpeech,
+        ];
+    }
+
+    /** @param mixed $rows @return list<array<string, mixed>> */
+    private function parsePriceRows(mixed $rows): array
+    {
         if (!is_array($rows) || !array_is_list($rows)) {
             throw new UsagePayloadException('BAD_REQUEST', 'prices must be an array.', Response::HTTP_BAD_REQUEST);
         }
@@ -406,7 +432,15 @@ final class UsagePayloadParser
         $provider = $this->parsePriceText($row, $index, 'provider');
         $operation = $this->parsePriceText($row, $index, 'operation');
 
-        $this->refuseForeignHalf($kind, $provider, $operation, $index);
+        if ($kind === UsagePrice::KIND_SPEECH && !array_key_exists('minute_price', $row)) {
+            throw new UsagePayloadException(
+                'BAD_REQUEST',
+                "prices[{$index}].minute_price is required for a speech price.",
+                Response::HTTP_BAD_REQUEST,
+            );
+        }
+
+        $this->refuseForeignHalf($kind, $provider, $operation, $key, $index);
 
         $amounts = $this->parsePriceAmounts($row, $index);
 
@@ -472,7 +506,7 @@ final class UsagePayloadParser
             );
         }
 
-        return $value;
+        return trim($value);
     }
 
     /**
@@ -486,6 +520,7 @@ final class UsagePayloadParser
         string $kind,
         string $provider,
         string $operation,
+        string $key,
         int $index,
     ): void {
         if ($kind === UsagePrice::KIND_TOOL && $provider !== '') {
@@ -503,6 +538,18 @@ final class UsagePayloadParser
                 Response::HTTP_UNPROCESSABLE_ENTITY,
             );
         }
+
+        if ($kind === UsagePrice::KIND_SPEECH && ($provider === '' || trim($provider) === '' || trim($key) === '')) {
+            throw new UsagePayloadException(
+                'INVALID_PROVIDER',
+                "prices[{$index}] speech prices require a non-empty provider and model key.",
+                Response::HTTP_UNPROCESSABLE_ENTITY,
+            );
+        }
+
+        if ($kind === UsagePrice::KIND_SPEECH && $operation !== '') {
+            throw new UsagePayloadException('INVALID_OPERATION', "prices[{$index}].operation must be empty for a speech price.", Response::HTTP_UNPROCESSABLE_ENTITY);
+        }
     }
 
     /**
@@ -515,14 +562,14 @@ final class UsagePayloadParser
 
         foreach (self::PRICE_FIELDS as $field) {
             $value = $row[$field] ?? 0;
-            if (!is_int($value) && !is_float($value)) {
+            if ((!is_int($value) && !is_float($value)) || !is_finite((float) $value)) {
                 throw new UsagePayloadException(
                     'BAD_REQUEST',
                     "prices[{$index}].{$field} must be a number.",
                     Response::HTTP_BAD_REQUEST,
                 );
             }
-            if ((float) $value < 0.0) {
+            if ((float) $value < 0.0 || (float) $value >= 1000000000000.0) {
                 throw new UsagePayloadException(
                     'INVALID_PRICE',
                     "prices[{$index}].{$field} must not be negative.",
@@ -530,6 +577,22 @@ final class UsagePayloadParser
                 );
             }
             $amounts[$field] = round((float) $value, 8);
+        }
+
+        $relevant = match ($row['kind'] ?? null) {
+            UsagePrice::KIND_MODEL => ['input_price', 'output_price', 'cached_price'],
+            UsagePrice::KIND_TOOL => ['call_price'],
+            UsagePrice::KIND_SPEECH => ['minute_price'],
+            default => [],
+        };
+        foreach ($amounts as $field => $amount) {
+            if (!in_array($field, $relevant, true) && $amount !== 0.0) {
+                throw new UsagePayloadException(
+                    'INVALID_PRICE',
+                    "prices[{$index}].{$field} must be zero for this price kind.",
+                    Response::HTTP_UNPROCESSABLE_ENTITY,
+                );
+            }
         }
 
         return $amounts;

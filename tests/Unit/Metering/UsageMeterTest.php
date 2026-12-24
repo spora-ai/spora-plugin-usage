@@ -9,6 +9,7 @@ use Psr\Log\LoggerInterface;
 use Spora\Drivers\ValueObjects\Usage;
 use Spora\Metering\LlmSubject;
 use Spora\Metering\LlmUsage;
+use Spora\Metering\SpeechSubject;
 use Spora\Metering\ToolSubject;
 use Spora\Metering\ToolUsage;
 use Spora\Metering\UsageDecision;
@@ -34,6 +35,91 @@ function usageMeter(?LoggerInterface $logger = null): UsageMeter
         $logger,
     );
 }
+
+it('settles speech by exact duration once and persists transcript atomically', function (): void {
+    $principalId = createUserPrincipal(UsageFixtures::createUser());
+    UsageFixtures::seedPool('principal', $principalId, 10.0);
+    Capsule::table('usage_prices')->insert([
+        'kind' => 'speech', 'provider' => 'openai', 'key' => 'transcribe', 'operation' => '',
+        'minute_price' => 6.0,
+    ]);
+    $context = UsageFixtures::context($principalId);
+    $subject = new SpeechSubject('openai', 'transcribe', 'media-1', 30000.0, true, 'en');
+    $transcripts = 0;
+    $meter = usageMeter();
+    $meter->evaluateSpeech($context, new SpeechSubject('openai', 'transcribe', 'media-1', null, true, 'en'));
+    expect($meter->settleSpeech($context, $subject, static function () use (&$transcripts): void {
+        $transcripts++;
+    }))->toBeNull()
+        ->and($transcripts)->toBe(1)
+        ->and((float) Capsule::table('usage_ledger')->value('credits'))->toBe(3.0)
+        ->and((int) Capsule::table('usage_ledger')->value('audio_duration_ms'))->toBe(30000)
+        ->and(Capsule::table('usage_reservations')->count())->toBe(0);
+});
+
+it('runs duplicate speech persistence without charging a second time', function (): void {
+    $principalId = createUserPrincipal(UsageFixtures::createUser());
+    UsageFixtures::seedPool('principal', $principalId, 10.0);
+    Capsule::table('usage_prices')->insert([
+        'kind' => 'speech', 'provider' => 'openai', 'key' => 'transcribe', 'operation' => '', 'minute_price' => 2.0,
+    ]);
+    $subject = new SpeechSubject('openai', 'transcribe', 'same-media', 60000.0, true);
+    $meter = usageMeter();
+    $calls = 0;
+    $meter->settleSpeech(UsageFixtures::context($principalId), $subject, static function () use (&$calls): void {
+        $calls++;
+    });
+    $meter->settleSpeech(UsageFixtures::context($principalId), $subject, static function () use (&$calls): void {
+        $calls++;
+    });
+    expect($calls)->toBe(2)
+        ->and(Capsule::table('usage_ledger')->where('kind', 'speech')->count())->toBe(1)
+        ->and((float) Capsule::table('usage_credits')->where('owner_type', 'principal')->where('owner_id', $principalId)->value('balance'))->toBe(8.0);
+});
+
+it('rechecks speech policy against the final duration and removes its hold on denial', function (): void {
+    $principalId = createUserPrincipal(UsageFixtures::createUser());
+    UsageFixtures::seedPool('principal', $principalId, 20.0);
+    Capsule::table('usage_prices')->insert([
+        'kind' => 'speech', 'provider' => 'openai', 'key' => 'transcribe', 'operation' => '', 'minute_price' => 6.0,
+    ]);
+    $meter = usageMeter();
+    $meter->setAdmissionPolicy(static function ($context, $subject, array $quote): ?UsageDecision {
+        return ($quote['credits'] ?? 0) > 4 ? new UsageDecision('Speech cap exceeded.', scope: 'speech:credits') : null;
+    });
+    $context = UsageFixtures::context($principalId);
+    expect($meter->evaluateSpeech($context, new SpeechSubject('openai', 'transcribe', 'media-policy', 30000, true)))->toBeNull()
+        ->and(Capsule::table('usage_reservations')->where('kind', 'speech')->count())->toBe(1);
+    $persisted = false;
+    $decision = $meter->settleSpeech(
+        $context,
+        new SpeechSubject('openai', 'transcribe', 'media-policy', 60000, true),
+        static function () use (&$persisted): void {
+            $persisted = true;
+        },
+    );
+    expect($decision?->scope)->toBe('speech:credits')
+        ->and($persisted)->toBeFalse()
+        ->and(Capsule::table('usage_reservations')->count())->toBe(0)
+        ->and(Capsule::table('usage_ledger')->where('kind', 'speech')->count())->toBe(0);
+});
+
+it('does not require price or duration for speech using principal credentials under policy', function (): void {
+    $principalId = createUserPrincipal(UsageFixtures::createUser());
+    $meter = usageMeter();
+    $meter->setAdmissionPolicy(static fn() => null);
+    $subject = new SpeechSubject('openai', 'unpriced', 'own-media', null, false);
+    $persisted = false;
+    expect($meter->settleSpeech(
+        UsageFixtures::context($principalId),
+        $subject,
+        static function () use (&$persisted): void {
+            $persisted = true;
+        },
+    ))->toBeNull()
+        ->and($persisted)->toBeTrue()
+        ->and(Capsule::table('usage_ledger')->where('kind', 'speech')->value('billed'))->toBe(0);
+});
 
 it('blocks a run whose credit pool is exhausted', function (): void {
     $userId = UsageFixtures::createUser();

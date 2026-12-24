@@ -234,6 +234,7 @@ it('reads a price book', function (): void {
             'output_price' => 0.0,
             'cached_price' => 0.0,
             'call_price' => 0.0,
+            'minute_price' => 0.0,
         ],
         [
             'kind' => 'tool',
@@ -244,8 +245,49 @@ it('reads a price book', function (): void {
             'output_price' => 0.0,
             'cached_price' => 0.0,
             'call_price' => 2.0,
+            'minute_price' => 0.0,
         ],
     ]);
+});
+
+it('reads exact provider and model speech minute prices', function (): void {
+    $parsed = (new UsagePayloadParser())->parsePrices(jsonRequest('PUT', '/api/v1/usage/prices', [
+        'prices' => [['kind' => 'speech', 'provider' => 'openai_compatible', 'key' => 'whisper-1', 'minute_price' => 0.125]],
+    ]));
+
+    expect($parsed[0])->toBe([
+        'kind' => 'speech', 'provider' => 'openai_compatible', 'key' => 'whisper-1', 'operation' => '',
+        'input_price' => 0.0, 'output_price' => 0.0, 'cached_price' => 0.0, 'call_price' => 0.0, 'minute_price' => 0.125,
+    ]);
+});
+
+it('refuses speech prices without a provider and irrelevant non-zero rates', function (): void {
+    $parser = new UsagePayloadParser();
+    $missingProvider = usageRefusal(fn() => $parser->parsePrices(jsonRequest('PUT', '/api/v1/usage/prices', [
+        'prices' => [['kind' => 'speech', 'key' => 'whisper-1', 'minute_price' => 0.125]],
+    ])));
+    $foreignRate = usageRefusal(fn() => $parser->parsePrices(jsonRequest('PUT', '/api/v1/usage/prices', [
+        'prices' => [['kind' => 'speech', 'provider' => 'openai_compatible', 'key' => 'whisper-1', 'call_price' => 1, 'minute_price' => 0.125]],
+    ])));
+
+    expect($missingProvider['status'])->toBe(422)->and($foreignRate['status'])->toBe(422);
+});
+
+it('requires an explicit finite speech minute rate and a boolean replacement marker', function (): void {
+    $parser = new UsagePayloadParser();
+    $missingRate = usageRefusal(fn() => $parser->parsePrices(jsonRequest('PUT', '/api/v1/usage/prices', [
+        'prices' => [['kind' => 'speech', 'provider' => 'mistral', 'key' => 'voxtral-mini-latest']],
+    ])));
+    $badMarker = usageRefusal(fn() => $parser->parsePriceReplacement(jsonRequest('PUT', '/api/v1/usage/prices', [
+        'replace_speech' => 'yes', 'prices' => [],
+    ])));
+    $overflow = usageRefusal(fn() => $parser->parsePrices(jsonRequest('PUT', '/api/v1/usage/prices', [
+        'prices' => [['kind' => 'speech', 'provider' => 'mistral', 'key' => 'voxtral-mini-latest', 'minute_price' => 1e15]],
+    ])));
+
+    expect($missingRate['status'])->toBe(400)
+        ->and($badMarker['status'])->toBe(400)
+        ->and($overflow['status'])->toBe(422);
 });
 
 it('refuses a price kind the domain does not have', function (): void {

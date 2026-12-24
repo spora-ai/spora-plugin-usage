@@ -93,12 +93,14 @@ Eleven endpoints appear under `/api/v1/usage` after install. The two `me` routes
 - `PUT /api/v1/usage/principals/{id}/limits` — replaces the **whole** set of limits for that principal; a limit that is absent from the payload is deleted.
 - `PUT /api/v1/usage/principals/{id}/credits` — grants an amount (a positive number adds to the balance, a negative one takes from it) and records a grant row.
 - `GET /api/v1/usage/prices` — the whole price book.
-- `PUT /api/v1/usage/prices` — replaces the **whole** price book.
+- `PUT /api/v1/usage/prices` — replaces the **whole** model/tool price book. Current clients include `replace_speech: true` to replace speech rows too; older clients that omit the marker leave existing speech rows untouched.
 - `GET /api/v1/usage/defaults` — the default limit sets, one per scope.
 - `PUT /api/v1/usage/defaults` — replaces the default limit sets that are **in the payload**; a scope that is not in the payload is left as it is.
 - `GET /api/v1/usage/unpriced` — the models and tools that have been used without a price row, and the calls that had a price and were not billed.
 
 A malformed value is a **400** and a value the server reads but will not store — a window outside the vocabulary, a negative cap — is a **422**. A missing principal is a **404**, and two rows in one payload that would collide are a **409**.
+
+Speech prices are keyed by the exact `provider` and model `key`, with an explicit `minute_price` in credits per minute and an empty `operation`. Include `replace_speech: true` when intentionally replacing or deleting speech prices. Speech rows included without that marker are ignored, preserving the existing server-side speech price set for clients that predate speech pricing.
 
 ## Settings
 

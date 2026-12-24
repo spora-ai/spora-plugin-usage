@@ -195,12 +195,12 @@ final class UsageAdminController
     public function replacePrices(Request $request): JsonResponse
     {
         try {
-            $prices = $this->parser->parsePrices($request);
+            $replacement = $this->parser->parsePriceReplacement($request);
         } catch (UsagePayloadException $e) {
             return $this->error($e->errorCode, $e->getMessage(), $e->status);
         }
 
-        $this->priceStore->replacePrices($prices);
+        $this->priceStore->replacePrices($replacement['prices'], $replacement['replace_speech']);
 
         return new JsonResponse(['data' => ['prices' => $this->priceStore->prices()]]);
     }
