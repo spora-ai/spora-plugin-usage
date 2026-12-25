@@ -158,6 +158,15 @@ final class UsageMeter implements UsageMeterInterface
             return null;
         }
 
+        return $this->settleNewSpeechOperation($context, $subject, $persistTranscript, $key);
+    }
+
+    private function settleNewSpeechOperation(
+        MeteringContext $context,
+        SpeechSubject $subject,
+        Closure $persistTranscript,
+        string $key,
+    ): ?UsageDecision {
         $price = $this->priceBook->priceForSpeech($subject->provider, $subject->model);
         $duration = $this->speechDuration($subject);
         $installationPaid = $subject->installationPaid;
