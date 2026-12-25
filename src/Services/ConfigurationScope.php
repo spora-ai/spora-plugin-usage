@@ -8,6 +8,7 @@ use Psr\Log\LoggerInterface;
 use Spora\Metering\LlmSubject;
 use Spora\Metering\MeteringContext;
 use Spora\Metering\MeteringSubject;
+use Spora\Metering\SpeechSubject;
 use Spora\Metering\ToolSubject;
 use Spora\Models\Agent;
 use Spora\Models\LLMDriverConfiguration;
@@ -49,6 +50,7 @@ final class ConfigurationScope
             return match (true) {
                 $subject instanceof LlmSubject => $this->llmIsInstallationScoped($context, $subject),
                 $subject instanceof ToolSubject => $this->toolIsInstallationScoped($subject),
+                $subject instanceof SpeechSubject => $subject->installationPaid,
                 default => true,
             };
         } catch (Throwable $e) {

@@ -135,7 +135,7 @@ final class UsagePlugin extends AbstractPlugin implements EventSubscriberInterfa
 
     public function schemaVersion(): int
     {
-        return 5;
+        return 7;
     }
 
     /**

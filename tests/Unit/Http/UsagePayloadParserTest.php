@@ -234,6 +234,7 @@ it('reads a price book', function (): void {
             'output_price' => 0.0,
             'cached_price' => 0.0,
             'call_price' => 0.0,
+            'minute_price' => 0.0,
         ],
         [
             'kind' => 'tool',
@@ -244,8 +245,118 @@ it('reads a price book', function (): void {
             'output_price' => 0.0,
             'cached_price' => 0.0,
             'call_price' => 2.0,
+            'minute_price' => 0.0,
         ],
     ]);
+});
+
+it('keeps treating explicit null legacy model rates as zero', function (): void {
+    $parsed = (new UsagePayloadParser())->parsePrices(jsonRequest('PUT', '/api/v1/usage/prices', [
+        'prices' => [[
+            'kind' => 'model', 'provider' => 'openai_compatible', 'key' => 'gpt-priced',
+            'input_price' => null, 'output_price' => null, 'cached_price' => null, 'call_price' => null,
+        ]],
+    ]));
+
+    expect($parsed[0])->toMatchArray([
+        'input_price' => 0.0, 'output_price' => 0.0, 'cached_price' => 0.0, 'call_price' => 0.0,
+    ]);
+});
+
+it('preserves irrelevant model and tool numeric rates from legacy price books', function (): void {
+    $parsed = (new UsagePayloadParser())->parsePrices(jsonRequest('PUT', '/api/v1/usage/prices', [
+        'prices' => [
+            ['kind' => 'model', 'provider' => 'openai_compatible', 'key' => 'gpt-priced', 'call_price' => 3],
+            ['kind' => 'tool', 'key' => 'Spora\\Tools\\EchoTool', 'input_price' => 2],
+        ],
+    ]));
+
+    expect($parsed[0]['call_price'])->toBe(3.0)
+        ->and($parsed[1]['input_price'])->toBe(2.0);
+});
+
+it('refuses a speech minute rate on a model or tool price', function (): void {
+    $parser = new UsagePayloadParser();
+    $model = usageRefusal(fn() => $parser->parsePrices(jsonRequest('PUT', '/api/v1/usage/prices', [
+        'prices' => [['kind' => 'model', 'provider' => 'openai_compatible', 'key' => 'gpt-priced', 'minute_price' => 0.1]],
+    ])));
+    $tool = usageRefusal(fn() => $parser->parsePrices(jsonRequest('PUT', '/api/v1/usage/prices', [
+        'prices' => [['kind' => 'tool', 'key' => 'Spora\\Tools\\EchoTool', 'minute_price' => 0.1]],
+    ])));
+
+    expect($model['status'])->toBe(422)->and($tool['status'])->toBe(422);
+});
+
+it('ignores speech rows before validating an unmarked legacy price replacement', function (): void {
+    $parsed = (new UsagePayloadParser())->parsePriceReplacement(jsonRequest('PUT', '/api/v1/usage/prices', [
+        'prices' => [
+            ['kind' => 'speech', 'provider' => 'mistral', 'key' => 'voxtral-mini-latest', 'minute_price' => null],
+            ['kind' => 'model', 'provider' => 'openai_compatible', 'key' => 'gpt-priced', 'input_price' => 0.5],
+        ],
+    ]));
+
+    expect($parsed['replace_speech'])->toBeFalse()
+        ->and(array_column($parsed['prices'], 'kind'))->toBe(['model']);
+});
+
+
+it('reads exact provider and model speech minute prices', function (): void {
+    $parsed = (new UsagePayloadParser())->parsePrices(jsonRequest('PUT', '/api/v1/usage/prices', [
+        'prices' => [['kind' => 'speech', 'provider' => 'openai_compatible', 'key' => 'whisper-1', 'minute_price' => 0.125]],
+    ]));
+
+    expect($parsed[0])->toBe([
+        'kind' => 'speech', 'provider' => 'openai_compatible', 'key' => 'whisper-1', 'operation' => '',
+        'input_price' => 0.0, 'output_price' => 0.0, 'cached_price' => 0.0, 'call_price' => 0.0, 'minute_price' => 0.125,
+    ]);
+});
+
+it('distinguishes speech prices with delimiters in provider and model IDs', function (): void {
+    $parser = new UsagePayloadParser();
+    $prices = [
+        ['kind' => 'speech', 'provider' => 'custom|regional', 'key' => 'transcribe', 'minute_price' => 0.125],
+        ['kind' => 'speech', 'provider' => 'custom', 'key' => 'regional|transcribe', 'minute_price' => 0.25],
+    ];
+    $parsed = $parser->parsePrices(jsonRequest('PUT', '/api/v1/usage/prices', ['prices' => $prices]));
+    expect(array_column($parsed, 'minute_price'))->toBe([0.125, 0.25]);
+
+    $duplicate = usageRefusal(fn() => $parser->parsePrices(jsonRequest('PUT', '/api/v1/usage/prices', [
+        'prices' => [$prices[0], $prices[0]],
+    ])));
+    expect($duplicate)->toBe(['status' => 409, 'code' => 'CONFLICT']);
+});
+
+it('refuses speech prices without a provider and irrelevant non-zero rates', function (): void {
+    $parser = new UsagePayloadParser();
+    $missingProvider = usageRefusal(fn() => $parser->parsePrices(jsonRequest('PUT', '/api/v1/usage/prices', [
+        'prices' => [['kind' => 'speech', 'key' => 'whisper-1', 'minute_price' => 0.125]],
+    ])));
+    $foreignRate = usageRefusal(fn() => $parser->parsePrices(jsonRequest('PUT', '/api/v1/usage/prices', [
+        'prices' => [['kind' => 'speech', 'provider' => 'openai_compatible', 'key' => 'whisper-1', 'call_price' => 1, 'minute_price' => 0.125]],
+    ])));
+
+    expect($missingProvider['status'])->toBe(422)->and($foreignRate['status'])->toBe(422);
+});
+
+it('requires an explicit finite speech minute rate and a boolean replacement marker', function (): void {
+    $parser = new UsagePayloadParser();
+    $missingRate = usageRefusal(fn() => $parser->parsePrices(jsonRequest('PUT', '/api/v1/usage/prices', [
+        'prices' => [['kind' => 'speech', 'provider' => 'mistral', 'key' => 'voxtral-mini-latest']],
+    ])));
+    $badMarker = usageRefusal(fn() => $parser->parsePriceReplacement(jsonRequest('PUT', '/api/v1/usage/prices', [
+        'replace_speech' => 'yes', 'prices' => [],
+    ])));
+    $overflow = usageRefusal(fn() => $parser->parsePrices(jsonRequest('PUT', '/api/v1/usage/prices', [
+        'prices' => [['kind' => 'speech', 'provider' => 'mistral', 'key' => 'voxtral-mini-latest', 'minute_price' => 1e15]],
+    ])));
+    $nullRate = usageRefusal(fn() => $parser->parsePrices(jsonRequest('PUT', '/api/v1/usage/prices', [
+        'prices' => [['kind' => 'speech', 'provider' => 'mistral', 'key' => 'voxtral-mini-latest', 'minute_price' => null]],
+    ])));
+
+    expect($missingRate['status'])->toBe(400)
+        ->and($badMarker['status'])->toBe(400)
+        ->and($nullRate['status'])->toBe(400)
+        ->and($overflow['status'])->toBe(422);
 });
 
 it('refuses a price kind the domain does not have', function (): void {
@@ -266,6 +377,17 @@ it('refuses a price without a key', function (): void {
     ])));
 
     expect($refusal)->toBe(['status' => 422, 'code' => 'INVALID_KEY']);
+});
+
+it('keeps missing and non-string price keys as bad requests', function (): void {
+    $parser = new UsagePayloadParser();
+    foreach ([[], ['key' => null], ['key' => 12]] as $keyFields) {
+        $refusal = usageRefusal(fn() => $parser->parsePrices(jsonRequest('PUT', '/api/v1/usage/prices', [
+            'prices' => [array_merge(['kind' => 'model'], $keyFields)],
+        ])));
+
+        expect($refusal)->toBe(['status' => 400, 'code' => 'BAD_REQUEST']);
+    }
 });
 
 it('refuses a tool price that names a provider', function (): void {

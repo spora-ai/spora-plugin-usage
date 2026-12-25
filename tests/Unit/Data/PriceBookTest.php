@@ -19,6 +19,7 @@ function seedModelPrice(string $provider, string $model, array $prices = []): vo
         'output_price' => $prices['output'] ?? 0.0,
         'cached_price' => $prices['cached'] ?? 0.0,
         'call_price'   => 0.0,
+        'minute_price' => 0.0,
     ]);
 }
 
@@ -36,6 +37,7 @@ function seedToolPrice(string $toolClass, string $operation, array $prices = [])
         'output_price' => 0.0,
         'cached_price' => 0.0,
         'call_price'   => $prices['call'] ?? 0.0,
+        'minute_price' => 0.0,
     ]);
 }
 
@@ -101,4 +103,35 @@ it('leaves a tool without a price row unpriced', function (): void {
     seedToolPrice('Spora\\Tools\\MediaTool', '', ['call' => 1.5]);
 
     expect((new PriceBook())->priceForTool('Spora\\Tools\\OtherTool', null))->toBeNull();
+});
+
+it('prices speech by exact provider and model', function (): void {
+    UsagePrice::create([
+        'kind' => UsagePrice::KIND_SPEECH,
+        'provider' => 'openai_compatible',
+        'key' => 'whisper-1',
+        'operation' => '',
+        'minute_price' => 0.12,
+    ]);
+    UsagePrice::create([
+        'kind' => UsagePrice::KIND_SPEECH,
+        'provider' => 'groq',
+        'key' => 'whisper-1',
+        'operation' => '',
+        'minute_price' => 0.08,
+    ]);
+
+    $book = new PriceBook();
+    expect($book->priceForSpeech('openai_compatible', 'whisper-1')?->minutePrice)->toBe(0.12)
+        ->and($book->priceForSpeech('groq', 'whisper-1')?->minutePrice)->toBe(0.08)
+        ->and($book->priceForSpeech('mistral', 'whisper-1'))->toBeNull()
+        ->and($book->priceForSpeech('openai_compatible', 'other-model'))->toBeNull();
+});
+
+it('charges speech proportionally by duration with the credit scale', function (): void {
+    $price = new Spora\Plugins\Usage\ValueObjects\SpeechPrice(0.12);
+
+    expect($price->creditsFor(30_000))->toBe(0.06)
+        ->and($price->creditsFor(90_000))->toBe(0.18)
+        ->and($price->creditsFor(1))->toBe(0.000002);
 });

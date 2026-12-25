@@ -11,27 +11,37 @@ use Spora\Metering\LlmSubject;
 use Spora\Metering\LlmUsage;
 use Spora\Metering\MeteringContext;
 use Spora\Metering\MeteringSubject;
+use Spora\Metering\SpeechSubject;
 use Spora\Metering\ToolSubject;
 use Spora\Metering\ToolUsage;
 use Spora\Metering\UsageDecision;
 use Spora\Metering\UsageMeterInterface;
 use Spora\Plugins\Usage\Services\ConfigurationScope;
 use Spora\Plugins\Usage\Services\CreditService;
+use Spora\Plugins\Usage\Services\InsufficientCreditsException;
 use Spora\Plugins\Usage\Services\PriceBook;
+use Spora\Plugins\Usage\Services\SpeechOperationIdMissingException;
 use Spora\Plugins\Usage\Services\UsageAttribution;
 use Spora\Plugins\Usage\Services\UsageLedger;
 use Spora\Plugins\Usage\Services\UsageLimitService;
 use Spora\Plugins\Usage\Services\UsageReservations;
 use Spora\Plugins\Usage\ValueObjects\CreditAmount;
 use Spora\Plugins\Usage\ValueObjects\LlmPrice;
+use Spora\Plugins\Usage\ValueObjects\SpeechPrice;
+use Spora\Plugins\Usage\ValueObjects\SpeechSettlement;
 use Spora\Plugins\Usage\ValueObjects\ToolPrice;
 use Throwable;
 use WeakMap;
 
 final class UsageMeter implements UsageMeterInterface
 {
+    public const RESERVES_POLICY_SPEECH = true;
+
     /** @var WeakMap<MeteringContext, array{LlmPrice|ToolPrice|null,?bool}> */
     private WeakMap $prices;
+
+    /** @var WeakMap<MeteringContext, array{price: ?SpeechPrice}> */
+    private WeakMap $speechPrices;
 
     private ?Closure $policy = null;
 
@@ -46,6 +56,7 @@ final class UsageMeter implements UsageMeterInterface
         private readonly UsageReservations $reservations = new UsageReservations(),
     ) {
         $this->prices = new WeakMap();
+        $this->speechPrices = new WeakMap();
     }
 
     /**
@@ -82,6 +93,180 @@ final class UsageMeter implements UsageMeterInterface
 
             return $this->policy === null ? null : new UsageDecision('Usage check unavailable.', scope: 'usage:unavailable');
         }
+    }
+
+    /** Speech is priced by duration and never consumes token or tool-call limits. */
+    public function evaluateSpeech(MeteringContext $context, SpeechSubject $subject): ?UsageDecision
+    {
+        unset($this->speechPrices[$context]);
+        try {
+            [$decision, $price] = Capsule::connection()->transaction(function () use ($context, $subject): array {
+                $this->reservations->lock($context);
+                $price = $this->read($context, $subject, 'pricing', fn() => $this->priceBook->priceForSpeech(
+                    $subject->provider,
+                    $subject->model,
+                ));
+                $paid = $subject->installationPaid;
+                $priced = $price !== null;
+                $duration = $this->speechDuration($subject);
+                $credits = match (true) {
+                    $paid === false || ($paid === true && $price?->minutePrice === 0.0) => 0.0,
+                    $price === null || $paid === null || $duration === null => null,
+                    default => $price->creditsFor($duration),
+                };
+                $quote = ['credits' => $credits, 'total_tokens' => 0, 'output_tokens' => 0,
+                    'llm_calls' => 0, 'tool_calls' => 0, 'speech_priced' => (int) $priced];
+                $decision = $this->checkOwners($context, $subject, $quote);
+                if (!$decision?->isHard() && $this->policy !== null) {
+                    $decision = ($this->policy)($context, $subject, $quote) ?? $decision;
+                }
+                if (!$decision?->isHard() && ($this->policy !== null || ($credits !== null && $credits > 0))) {
+                    $this->reservations->hold($context, $subject, $quote);
+                }
+                return [$decision, $price];
+            }, 3);
+            if (!$decision?->isHard()) {
+                // Null and zero prices are part of the admission decision too.
+                $this->speechPrices[$context] = ['price' => $price];
+            }
+            return $decision;
+        } catch (Throwable $e) {
+            $this->logFailure('evaluate_speech', $context, 'speech', $e);
+            return $this->policy === null ? null : new UsageDecision('Usage check unavailable.', scope: 'usage:unavailable');
+        }
+    }
+
+    /** Commit transcript persistence and the final duration charge atomically. */
+    public function settleSpeech(MeteringContext $context, SpeechSubject $subject, Closure $persistTranscript): ?UsageDecision
+    {
+        try {
+            return Capsule::connection()->transaction(
+                fn(): ?UsageDecision => $this->settleSpeechInTransaction($context, $subject, $persistTranscript),
+                3,
+            );
+        } catch (Throwable $e) {
+            $insufficientCredits = $e instanceof InsufficientCreditsException;
+            if (!$insufficientCredits) {
+                $this->logFailure('settle_speech', $context, 'speech', $e);
+            }
+
+            // A failed transaction can restore a provisional hold on rollback.
+            // Remove it separately so it cannot block later calls until TTL.
+            try {
+                Capsule::connection()->transaction(function () use ($context): void {
+                    $this->reservations->deleteHold($context);
+                }, 3);
+            } catch (Throwable $cleanupError) {
+                $this->logFailure('cancel_speech_hold', $context, 'speech', $cleanupError);
+            }
+
+            return $insufficientCredits
+                ? new UsageDecision('Insufficient available credits.', scope: 'credits:balance')
+                : new UsageDecision('Speech settlement failed.', scope: 'speech:settlement');
+        } finally {
+            $this->forgetReservation($context);
+        }
+    }
+
+    private function settleSpeechInTransaction(
+        MeteringContext $context,
+        SpeechSubject $subject,
+        Closure $persistTranscript,
+    ): ?UsageDecision {
+        $this->reservations->lock($context);
+        $this->reservations->deleteHold($context);
+        $key = $this->speechIdempotencyKey($context, $subject);
+        if (Capsule::table('usage_ledger')->where('speech_idempotency_key', $key)->exists()) {
+            $persistTranscript();
+
+            return null;
+        }
+
+        return $this->settleNewSpeechOperation($context, $subject, $persistTranscript, $key);
+    }
+
+    private function settleNewSpeechOperation(
+        MeteringContext $context,
+        SpeechSubject $subject,
+        Closure $persistTranscript,
+        string $key,
+    ): ?UsageDecision {
+        // A preflight makes the admitted price authoritative for this request,
+        // including an explicitly free or currently unpriced model. Direct
+        // settlement without a preflight retains the historical live lookup.
+        $price = $this->speechPrices->offsetExists($context)
+            ? $this->speechPrices[$context]['price']
+            : $this->priceBook->priceForSpeech($subject->provider, $subject->model);
+        $duration = $this->speechDuration($subject);
+        $installationPaid = $subject->installationPaid;
+        $paid = $installationPaid === true;
+        if ($paid && $price !== null && $price->minutePrice > 0.0 && $duration === null) {
+            return new UsageDecision('Speech usage cannot be priced safely.', scope: 'speech:unpriced');
+        }
+
+        $quoteCredits = match (true) {
+            $installationPaid === false => 0.0,
+            $installationPaid === true && $price?->minutePrice === 0.0 => 0.0,
+            $price === null || $installationPaid === null || $duration === null => null,
+            default => $price->creditsFor($duration),
+        };
+        $decision = $this->checkFinalSpeechAdmission($context, $subject, $quoteCredits, $price !== null);
+        if ($decision?->isHard()) {
+            return $decision;
+        }
+
+        $this->ledger->recordSpeech($context, $subject, new SpeechSettlement(
+            $duration,
+            $quoteCredits ?? 0.0,
+            $price !== null,
+            $paid,
+            $this->attribution->scopesFor($context),
+            $key,
+        ));
+
+        $persistTranscript();
+        return null;
+    }
+
+    private function checkFinalSpeechAdmission(
+        MeteringContext $context,
+        SpeechSubject $subject,
+        ?float $credits,
+        bool $priced,
+    ): ?UsageDecision {
+        $quote = ['credits' => $credits, 'total_tokens' => 0, 'output_tokens' => 0,
+            'llm_calls' => 0, 'tool_calls' => 0, 'speech_priced' => (int) $priced];
+        $decision = $this->checkOwners($context, $subject, $quote);
+        if (!$decision?->isHard() && $this->policy !== null) {
+            $decision = ($this->policy)($context, $subject, $quote) ?? $decision;
+        }
+
+        return $decision;
+    }
+
+    private function speechIdempotencyKey(MeteringContext $context, SpeechSubject $subject): string
+    {
+        // Earlier development versions of Core did not expose an operation ID.
+        $operationId = get_object_vars($subject)['operationId'] ?? null;
+        if (!is_string($operationId) || $operationId === '') {
+            throw new SpeechOperationIdMissingException('Speech settlement requires a Core speech operation ID.');
+        }
+
+        return hash('sha256', serialize([
+            $context->principalId,
+            $operationId,
+            $subject->mediaId,
+            $subject->provider,
+            $subject->model,
+            $subject->language,
+            $subject->installationPaid,
+        ]));
+    }
+
+    private function speechDuration(SpeechSubject $subject): ?float
+    {
+        $duration = $subject->durationMs;
+        return $duration !== null && is_finite($duration) && $duration > 0.0 ? $duration : null;
     }
 
     /** @param array<string,int|float|null> $quote */
@@ -190,6 +375,7 @@ final class UsageMeter implements UsageMeterInterface
 
         $this->reservations->forget($context);
         unset($this->prices[$context]);
+        unset($this->speechPrices[$context]);
     }
 
     public function recordLlmUsage(MeteringContext $context, LlmUsage $usage): void

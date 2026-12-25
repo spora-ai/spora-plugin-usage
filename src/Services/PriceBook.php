@@ -6,6 +6,7 @@ namespace Spora\Plugins\Usage\Services;
 
 use Spora\Plugins\Usage\Models\UsagePrice;
 use Spora\Plugins\Usage\ValueObjects\LlmPrice;
+use Spora\Plugins\Usage\ValueObjects\SpeechPrice;
 use Spora\Plugins\Usage\ValueObjects\ToolPrice;
 
 /**
@@ -61,5 +62,17 @@ final class PriceBook
         }
 
         return new ToolPrice($row->call_price);
+    }
+
+    public function priceForSpeech(string $provider, string $model): ?SpeechPrice
+    {
+        $row = UsagePrice::query()
+            ->where('kind', UsagePrice::KIND_SPEECH)
+            ->where('provider', $provider)
+            ->where('key', $model)
+            ->where('operation', '')
+            ->first();
+
+        return $row === null ? null : new SpeechPrice($row->minute_price);
     }
 }

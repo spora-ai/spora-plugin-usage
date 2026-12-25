@@ -4,8 +4,6 @@ declare(strict_types=1);
 
 namespace Spora\Plugins\Usage\Http;
 
-use JsonException;
-use Spora\Http\JsonControllerHelpers;
 use Spora\Plugins\Usage\Http\Exceptions\UsagePayloadException;
 use Spora\Plugins\Usage\Models\UsageDefaultLimit;
 use Spora\Plugins\Usage\Models\UsageLimit;
@@ -29,9 +27,12 @@ use Symfony\Component\HttpFoundation\Response;
  */
 final class UsagePayloadParser
 {
-    use JsonControllerHelpers;
+    private readonly UsageRequestBody $requestBody;
 
-    private const ERR_INVALID_JSON = 'Request body must be valid JSON.';
+    public function __construct()
+    {
+        $this->requestBody = new UsageRequestBody();
+    }
 
     private const LIMIT_UNITS = [
         UsageLimit::UNIT_CREDITS,
@@ -52,16 +53,16 @@ final class UsagePayloadParser
         WindowCalculator::WINDOW_TOTAL,
     ];
 
-    private const PRICE_KINDS = [UsagePrice::KIND_MODEL, UsagePrice::KIND_TOOL];
+    private const PRICE_KINDS = [UsagePrice::KIND_MODEL, UsagePrice::KIND_TOOL, UsagePrice::KIND_SPEECH];
 
-    private const PRICE_FIELDS = ['input_price', 'output_price', 'cached_price', 'call_price'];
+    private const PRICE_FIELDS = ['input_price', 'output_price', 'cached_price', 'call_price', 'minute_price'];
 
     /**
      * @return list<array{window: string, window_size: int, unit: string, cap: float|int, mode: string, enabled: bool}>
      */
     public function parseLimits(Request $request): array
     {
-        $rows = $this->body($request)['limits'] ?? null;
+        $rows = $this->requestBody->read($request)['limits'] ?? null;
         if (!is_array($rows) || !array_is_list($rows)) {
             throw new UsagePayloadException('BAD_REQUEST', 'limits must be an array.', Response::HTTP_BAD_REQUEST);
         }
@@ -79,7 +80,7 @@ final class UsagePayloadParser
      */
     public function parseDefaultLimits(Request $request): array
     {
-        $defaults = $this->body($request)['defaults'] ?? null;
+        $defaults = $this->requestBody->read($request)['defaults'] ?? null;
         if (!is_array($defaults)) {
             throw new UsagePayloadException('BAD_REQUEST', 'defaults must be an object.', Response::HTTP_BAD_REQUEST);
         }
@@ -148,7 +149,7 @@ final class UsagePayloadParser
      */
     public function parseGrant(Request $request): array
     {
-        $body = $this->body($request);
+        $body = $this->requestBody->read($request);
 
         $amount = $body['amount'] ?? null;
         if (!is_int($amount) && !is_float($amount)) {
@@ -178,7 +179,33 @@ final class UsagePayloadParser
      */
     public function parsePrices(Request $request): array
     {
-        $rows = $this->body($request)['prices'] ?? null;
+        $rows = $this->requestBody->read($request)['prices'] ?? null;
+        return $this->parsePriceRows($rows);
+    }
+
+    /**
+     * Parse a price book replacement while distinguishing a new client's
+     * explicit speech replacement from a legacy whole-book save.
+     *
+     * @return array{prices: list<array<string, mixed>>, replace_speech: bool}
+     */
+    public function parsePriceReplacement(Request $request): array
+    {
+        $body = $this->requestBody->read($request);
+        $replaceSpeech = $body['replace_speech'] ?? false;
+        if (!is_bool($replaceSpeech)) {
+            throw new UsagePayloadException('BAD_REQUEST', 'replace_speech must be a boolean.', Response::HTTP_BAD_REQUEST);
+        }
+
+        return [
+            'prices' => $this->parsePriceRows($body['prices'] ?? null, ignoreSpeech: !$replaceSpeech),
+            'replace_speech' => $replaceSpeech,
+        ];
+    }
+
+    /** @param mixed $rows @return list<array<string, mixed>> */
+    private function parsePriceRows(mixed $rows, bool $ignoreSpeech = false): array
+    {
         if (!is_array($rows) || !array_is_list($rows)) {
             throw new UsagePayloadException('BAD_REQUEST', 'prices must be an array.', Response::HTTP_BAD_REQUEST);
         }
@@ -190,10 +217,13 @@ final class UsagePayloadParser
             if (!is_array($row)) {
                 throw new UsagePayloadException('BAD_REQUEST', "prices[{$index}] must be an object.", Response::HTTP_BAD_REQUEST);
             }
+            if ($ignoreSpeech && ($row['kind'] ?? null) === UsagePrice::KIND_SPEECH) {
+                continue;
+            }
 
             $price = $this->parsePrice($row, (int) $index);
 
-            $key = $price['kind'] . '|' . $price['provider'] . '|' . $price['key'] . '|' . $price['operation'];
+            $key = serialize([$price['kind'], $price['provider'], $price['key'], $price['operation']]);
             if (isset($seen[$key])) {
                 throw new UsagePayloadException(
                     'CONFLICT',
@@ -402,11 +432,26 @@ final class UsagePayloadParser
     private function parsePrice(array $row, int $index): array
     {
         $kind = $this->parsePriceKind($row, $index);
-        $key = $this->parsePriceKey($row, $index);
+        $key = $this->parsePriceText($row, $index, 'key');
+        if ($key === '') {
+            throw new UsagePayloadException(
+                'INVALID_KEY',
+                "prices[{$index}].key must not be empty.",
+                Response::HTTP_UNPROCESSABLE_ENTITY,
+            );
+        }
         $provider = $this->parsePriceText($row, $index, 'provider');
         $operation = $this->parsePriceText($row, $index, 'operation');
 
-        $this->refuseForeignHalf($kind, $provider, $operation, $index);
+        if ($kind === UsagePrice::KIND_SPEECH && !array_key_exists('minute_price', $row)) {
+            throw new UsagePayloadException(
+                'BAD_REQUEST',
+                "prices[{$index}].minute_price is required for a speech price.",
+                Response::HTTP_BAD_REQUEST,
+            );
+        }
+
+        $this->refuseForeignHalf($kind, $provider, $operation, $key, $index);
 
         $amounts = $this->parsePriceAmounts($row, $index);
 
@@ -441,29 +486,9 @@ final class UsagePayloadParser
     /**
      * @param array<string, mixed> $row
      */
-    private function parsePriceKey(array $row, int $index): string
-    {
-        $key = $row['key'] ?? null;
-        if (!is_string($key)) {
-            throw new UsagePayloadException('BAD_REQUEST', "prices[{$index}].key must be a string.", Response::HTTP_BAD_REQUEST);
-        }
-        if (trim($key) === '') {
-            throw new UsagePayloadException(
-                'INVALID_KEY',
-                "prices[{$index}].key must not be empty.",
-                Response::HTTP_UNPROCESSABLE_ENTITY,
-            );
-        }
-
-        return trim($key);
-    }
-
-    /**
-     * @param array<string, mixed> $row
-     */
     private function parsePriceText(array $row, int $index, string $field): string
     {
-        $value = $row[$field] ?? '';
+        $value = $row[$field] ?? ($field === 'key' ? null : '');
         if (!is_string($value)) {
             throw new UsagePayloadException(
                 'BAD_REQUEST',
@@ -472,7 +497,7 @@ final class UsagePayloadParser
             );
         }
 
-        return $value;
+        return trim($value);
     }
 
     /**
@@ -486,6 +511,7 @@ final class UsagePayloadParser
         string $kind,
         string $provider,
         string $operation,
+        string $key,
         int $index,
     ): void {
         if ($kind === UsagePrice::KIND_TOOL && $provider !== '') {
@@ -503,6 +529,18 @@ final class UsagePayloadParser
                 Response::HTTP_UNPROCESSABLE_ENTITY,
             );
         }
+
+        if ($kind === UsagePrice::KIND_SPEECH && ($provider === '' || trim($provider) === '' || trim($key) === '')) {
+            throw new UsagePayloadException(
+                'INVALID_PROVIDER',
+                "prices[{$index}] speech prices require a non-empty provider and model key.",
+                Response::HTTP_UNPROCESSABLE_ENTITY,
+            );
+        }
+
+        if ($kind === UsagePrice::KIND_SPEECH && $operation !== '') {
+            throw new UsagePayloadException('INVALID_OPERATION', "prices[{$index}].operation must be empty for a speech price.", Response::HTTP_UNPROCESSABLE_ENTITY);
+        }
     }
 
     /**
@@ -511,18 +549,20 @@ final class UsagePayloadParser
      */
     private function parsePriceAmounts(array $row, int $index): array
     {
+        $isSpeech = ($row['kind'] ?? null) === UsagePrice::KIND_SPEECH;
         $amounts = [];
 
         foreach (self::PRICE_FIELDS as $field) {
-            $value = $row[$field] ?? 0;
-            if (!is_int($value) && !is_float($value)) {
+            $required = $isSpeech && $field === 'minute_price';
+            $value = $row[$field] ?? ($required ? null : 0);
+            if ((!is_int($value) && !is_float($value)) || !is_finite((float) $value)) {
                 throw new UsagePayloadException(
                     'BAD_REQUEST',
                     "prices[{$index}].{$field} must be a number.",
                     Response::HTTP_BAD_REQUEST,
                 );
             }
-            if ((float) $value < 0.0) {
+            if ((float) $value < 0.0 || (float) $value >= 1000000000000.0) {
                 throw new UsagePayloadException(
                     'INVALID_PRICE',
                     "prices[{$index}].{$field} must not be negative.",
@@ -532,24 +572,18 @@ final class UsagePayloadParser
             $amounts[$field] = round((float) $value, 8);
         }
 
+        $foreignAmounts = $isSpeech ? array_diff_key($amounts, ['minute_price' => true]) : ['minute_price' => $amounts['minute_price']];
+        $field = array_key_first(array_filter($foreignAmounts));
+        $message = $isSpeech ? 'must be zero for a speech price.' : 'is only valid for a speech price.';
+        if ($field !== null) {
+            throw new UsagePayloadException(
+                'INVALID_PRICE',
+                "prices[{$index}].{$field} {$message}",
+                Response::HTTP_UNPROCESSABLE_ENTITY,
+            );
+        }
+
         return $amounts;
     }
 
-    /**
-     * The body of the request, read the way the API reads one.
-     *
-     * A body that is not JSON is refused here, before a field of it is
-     * read: the refusal is the same one the API gives for a body it cannot
-     * decode, whichever route asked for it.
-     *
-     * @return array<string, mixed>
-     */
-    private function body(Request $request): array
-    {
-        try {
-            return $this->decodeJson($request);
-        } catch (JsonException) {
-            throw new UsagePayloadException('INVALID_JSON', self::ERR_INVALID_JSON, Response::HTTP_BAD_REQUEST);
-        }
-    }
 }
