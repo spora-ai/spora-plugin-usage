@@ -5,6 +5,7 @@ declare(strict_types=1);
 use Illuminate\Database\Capsule\Manager as Capsule;
 use Illuminate\Database\Migrations\Migration;
 use Illuminate\Database\Schema\Blueprint;
+use Spora\Plugins\Usage\Services\SpeechMigrationGuard;
 
 return new class extends Migration {
     public function up(): void
@@ -32,6 +33,8 @@ return new class extends Migration {
 
     public function down(): void
     {
+        SpeechMigrationGuard::assertNoSpeechState();
+
         if (Capsule::schema()->hasTable('usage_reservations') && Capsule::schema()->hasColumn('usage_reservations', 'kind')) {
             Capsule::schema()->table('usage_reservations', static fn (Blueprint $table) => $table->dropColumn('kind'));
         }
@@ -45,4 +48,5 @@ return new class extends Migration {
             }
         }
     }
+
 };

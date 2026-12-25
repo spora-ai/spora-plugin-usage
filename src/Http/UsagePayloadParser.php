@@ -198,13 +198,13 @@ final class UsagePayloadParser
         }
 
         return [
-            'prices' => $this->parsePriceRows($body['prices'] ?? null),
+            'prices' => $this->parsePriceRows($body['prices'] ?? null, ignoreSpeech: !$replaceSpeech),
             'replace_speech' => $replaceSpeech,
         ];
     }
 
     /** @param mixed $rows @return list<array<string, mixed>> */
-    private function parsePriceRows(mixed $rows): array
+    private function parsePriceRows(mixed $rows, bool $ignoreSpeech = false): array
     {
         if (!is_array($rows) || !array_is_list($rows)) {
             throw new UsagePayloadException('BAD_REQUEST', 'prices must be an array.', Response::HTTP_BAD_REQUEST);
@@ -216,6 +216,9 @@ final class UsagePayloadParser
         foreach ($rows as $index => $row) {
             if (!is_array($row)) {
                 throw new UsagePayloadException('BAD_REQUEST', "prices[{$index}] must be an object.", Response::HTTP_BAD_REQUEST);
+            }
+            if ($ignoreSpeech && ($row['kind'] ?? null) === UsagePrice::KIND_SPEECH) {
+                continue;
             }
 
             $price = $this->parsePrice($row, (int) $index);
@@ -571,20 +574,22 @@ final class UsagePayloadParser
             $amounts[$field] = round((float) $value, 8);
         }
 
-        $relevant = match ($row['kind'] ?? null) {
-            UsagePrice::KIND_MODEL => ['input_price', 'output_price', 'cached_price'],
-            UsagePrice::KIND_TOOL => ['call_price'],
-            UsagePrice::KIND_SPEECH => ['minute_price'],
-            default => [],
-        };
-        foreach ($amounts as $field => $amount) {
-            if (!in_array($field, $relevant, true) && $amount !== 0.0) {
-                throw new UsagePayloadException(
-                    'INVALID_PRICE',
-                    "prices[{$index}].{$field} must be zero for this price kind.",
-                    Response::HTTP_UNPROCESSABLE_ENTITY,
-                );
+        if (($row['kind'] ?? null) === UsagePrice::KIND_SPEECH) {
+            foreach ($amounts as $field => $amount) {
+                if ($field !== 'minute_price' && $amount !== 0.0) {
+                    throw new UsagePayloadException(
+                        'INVALID_PRICE',
+                        "prices[{$index}].{$field} must be zero for a speech price.",
+                        Response::HTTP_UNPROCESSABLE_ENTITY,
+                    );
+                }
             }
+        } elseif ($amounts['minute_price'] !== 0.0) {
+            throw new UsagePayloadException(
+                'INVALID_PRICE',
+                "prices[{$index}].minute_price is only valid for a speech price.",
+                Response::HTTP_UNPROCESSABLE_ENTITY,
+            );
         }
 
         return $amounts;

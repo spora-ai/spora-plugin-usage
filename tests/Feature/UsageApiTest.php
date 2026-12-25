@@ -643,16 +643,20 @@ it('round trips speech price rows without changing the model and tool row shape'
     $response = usagePut($router, $csrf, '/api/v1/usage/prices', [
         'replace_speech' => true,
         'prices' => [
-            ['kind' => 'model', 'provider' => 'openai_compatible', 'key' => 'gpt-priced', 'input_price' => 0.1],
+            ['kind' => 'model', 'provider' => 'openai_compatible', 'key' => 'gpt-priced', 'input_price' => 0.1, 'call_price' => 3],
             ['kind' => 'speech', 'provider' => 'mistral', 'key' => 'voxtral-mini-latest', 'minute_price' => 0.24],
+            ['kind' => 'tool', 'key' => 'Spora\\Tools\\EchoTool', 'call_price' => 0.5, 'input_price' => 2],
         ],
     ]);
 
     expect($response->getStatusCode())->toBe(200);
     $prices = usageBody($response)['data']['prices'];
     expect($prices[0])->not->toHaveKey('minute_price')
+        ->and((float) $prices[0]['call_price'])->toBe(3.0)
         ->and($prices[1]['kind'])->toBe('speech')
-        ->and($prices[1]['minute_price'])->toBe(0.24);
+        ->and($prices[1]['minute_price'])->toBe(0.24)
+        ->and($prices[2]['kind'])->toBe('tool')
+        ->and((float) $prices[2]['input_price'])->toBe(2.0);
 });
 
 it('preserves speech prices for legacy replacements and allows explicit speech deletion', function (): void {
@@ -670,14 +674,19 @@ it('preserves speech prices for legacy replacements and allows explicit speech d
 
     // Older v0.1.2 clients send a whole book without a replacement marker.
     $preserved = usagePut($router, $csrf, '/api/v1/usage/prices', [
-        'prices' => [['kind' => 'model', 'provider' => 'openai_compatible', 'key' => 'gpt-priced', 'input_price' => 0.2]],
+        'prices' => [
+            // Legacy clients can carry a speech row without the speech-only field.
+            ['kind' => 'speech', 'provider' => 'mistral', 'key' => 'voxtral-mini-latest'],
+            ['kind' => 'model', 'provider' => 'openai_compatible', 'key' => 'gpt-priced', 'input_price' => 0.2],
+        ],
     ]);
     $speechRows = array_values(array_filter(
         usageBody($preserved)['data']['prices'],
         static fn(array $price): bool => $price['kind'] === 'speech',
     ));
     expect($speechRows)->toHaveCount(1)
-        ->and($speechRows[0]['minute_price'])->toBe(0.24);
+        ->and($speechRows[0]['minute_price'])->toBe(0.24)
+        ->and((float) Capsule::table('usage_prices')->where('kind', 'model')->value('input_price'))->toBe(0.2);
 
     $deleted = usagePut($router, $csrf, '/api/v1/usage/prices', [
         'replace_speech' => true,

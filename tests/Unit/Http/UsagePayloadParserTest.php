@@ -263,6 +263,43 @@ it('keeps treating explicit null legacy model rates as zero', function (): void 
     ]);
 });
 
+it('preserves irrelevant model and tool numeric rates from legacy price books', function (): void {
+    $parsed = (new UsagePayloadParser())->parsePrices(jsonRequest('PUT', '/api/v1/usage/prices', [
+        'prices' => [
+            ['kind' => 'model', 'provider' => 'openai_compatible', 'key' => 'gpt-priced', 'call_price' => 3],
+            ['kind' => 'tool', 'key' => 'Spora\\Tools\\EchoTool', 'input_price' => 2],
+        ],
+    ]));
+
+    expect($parsed[0]['call_price'])->toBe(3.0)
+        ->and($parsed[1]['input_price'])->toBe(2.0);
+});
+
+it('refuses a speech minute rate on a model or tool price', function (): void {
+    $parser = new UsagePayloadParser();
+    $model = usageRefusal(fn() => $parser->parsePrices(jsonRequest('PUT', '/api/v1/usage/prices', [
+        'prices' => [['kind' => 'model', 'provider' => 'openai_compatible', 'key' => 'gpt-priced', 'minute_price' => 0.1]],
+    ])));
+    $tool = usageRefusal(fn() => $parser->parsePrices(jsonRequest('PUT', '/api/v1/usage/prices', [
+        'prices' => [['kind' => 'tool', 'key' => 'Spora\\Tools\\EchoTool', 'minute_price' => 0.1]],
+    ])));
+
+    expect($model['status'])->toBe(422)->and($tool['status'])->toBe(422);
+});
+
+it('ignores speech rows before validating an unmarked legacy price replacement', function (): void {
+    $parsed = (new UsagePayloadParser())->parsePriceReplacement(jsonRequest('PUT', '/api/v1/usage/prices', [
+        'prices' => [
+            ['kind' => 'speech', 'provider' => 'mistral', 'key' => 'voxtral-mini-latest', 'minute_price' => null],
+            ['kind' => 'model', 'provider' => 'openai_compatible', 'key' => 'gpt-priced', 'input_price' => 0.5],
+        ],
+    ]));
+
+    expect($parsed['replace_speech'])->toBeFalse()
+        ->and(array_column($parsed['prices'], 'kind'))->toBe(['model']);
+});
+
+
 it('reads exact provider and model speech minute prices', function (): void {
     $parsed = (new UsagePayloadParser())->parsePrices(jsonRequest('PUT', '/api/v1/usage/prices', [
         'prices' => [['kind' => 'speech', 'provider' => 'openai_compatible', 'key' => 'whisper-1', 'minute_price' => 0.125]],

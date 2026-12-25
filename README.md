@@ -13,7 +13,7 @@ composer require spora-ai/spora-plugin-usage-frontend
 
 Both packages are required: the PHP package ships the migration, the price book, the meter, the admin API and the admin-panel metadata (`UsageApp` → `VueAppInterface`), and the frontend package ships the Vue IIFE bundle that the host SPA lazy-loads from `/plugins/usage/main.js`.
 
-Requires `spora-ai/spora-core` ≥ 0.33.0 — the floor the manifest declares. The plugin implements core's usage-metering seam (`Spora\Metering\UsageMeterInterface`), which the next core release carries. Core binds that seam to a null object so an install without a metering plugin behaves exactly as it did before the seam existed; this plugin's `ContainerBuildingEvent` binding replaces the null object with the meter that charges for the work.
+Model and tool metering require `spora-ai/spora-core` ≥ 0.33.0. Core uses a null meter on its own. This plugin supplies the usage meter through `ContainerBuildingEvent`. Speech metering additionally requires Core's speech admission and settlement hooks and `SpeechSubject::operationId`.
 
 ## What it does
 
@@ -127,7 +127,11 @@ By default, a failed read only skips the unavailable input. The meter logs the f
 
 Applications can register a stricter check with `UsageMeter::setAdmissionPolicy()`. It runs under the same owner locks, receives the context, subject and quote, and returns a decision or null. A null credit or token quote indicates an unknown cost or bound. A zero indicates that the call consumes none of that unit. When a policy is installed a failed preflight, including a price lookup error, denies the call.
 
-Run the host schema installer before restarting workers. Schema 4 adds cache writes and tool outcomes. Schema 5 adds transient holds. Stop workers and let pending calls finish before a downgrade. Keep ledger data backed up.
+Speech settlement deduplicates repeated settlement of the same Core request `operationId` while its ledger row is retained. Core creates a fresh ID for each transcription request, and each request can be charged independently.
+
+Run the host schema installer before restarting workers. Schema 4 adds cache writes and tool outcomes, schema 5 adds transient holds, and speech metering adds duration, operation key, reservation kind and minute-price state. Replace all PHP workers and price-book writers before adding speech prices or enabling speech metering. Older price writers replace the entire price book and can delete speech prices. Older workers can count speech holds as model calls.
+
+Both speech migrations check for speech prices, ledger rows, operation keys and active speech holds before rolling back. A rollback of an unused speech schema can proceed after workers finish and stop. If speech data already exists, preserve the current database, including prices and ledger data, and use a verified backup and restore plan for the target version. Restore speech prices and billing data before re-enabling speech metering after an upgrade.
 
 ## Translations
 
