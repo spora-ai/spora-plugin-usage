@@ -130,30 +130,27 @@ final class UsageMeter implements UsageMeterInterface
                 fn(): ?UsageDecision => $this->settleSpeechInTransaction($context, $subject, $persistTranscript),
                 3,
             );
-        } catch (InsufficientCreditsException) {
-            $this->cleanupSpeechHold($context);
-
-            return new UsageDecision('Insufficient available credits.', scope: 'credits:balance');
         } catch (Throwable $e) {
-            $this->logFailure('settle_speech', $context, 'speech', $e);
-            $this->cleanupSpeechHold($context);
+            $insufficientCredits = $e instanceof InsufficientCreditsException;
+            if (!$insufficientCredits) {
+                $this->logFailure('settle_speech', $context, 'speech', $e);
+            }
 
-            return new UsageDecision('Speech settlement failed.', scope: 'speech:settlement');
+            // A failed transaction can restore a provisional hold on rollback.
+            // Remove it separately so it cannot block later calls until TTL.
+            try {
+                Capsule::connection()->transaction(function () use ($context): void {
+                    $this->reservations->deleteHold($context);
+                }, 3);
+            } catch (Throwable $cleanupError) {
+                $this->logFailure('cancel_speech_hold', $context, 'speech', $cleanupError);
+            }
+
+            return $insufficientCredits
+                ? new UsageDecision('Insufficient available credits.', scope: 'credits:balance')
+                : new UsageDecision('Speech settlement failed.', scope: 'speech:settlement');
         } finally {
             $this->forgetReservation($context);
-        }
-    }
-
-    private function cleanupSpeechHold(MeteringContext $context): void
-    {
-        // A failed transaction can restore a provisional hold on rollback.
-        // Remove it separately so it cannot block later calls until TTL.
-        try {
-            Capsule::connection()->transaction(function () use ($context): void {
-                $this->reservations->deleteHold($context);
-            }, 3);
-        } catch (Throwable $cleanupError) {
-            $this->logFailure('cancel_speech_hold', $context, 'speech', $cleanupError);
         }
     }
 
