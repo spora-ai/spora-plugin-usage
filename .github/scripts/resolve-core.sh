@@ -15,7 +15,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 
-SPEECH_CORE_COMMIT='4cc873d9626d42629a1971e0faf0c17217046693'
+SPEECH_CORE_COMMIT='a9850fbef9bf94d84f1bb17da4746bf321ba0f2b'
 CORE_REPO='https://github.com/spora-ai/spora-core.git'
 
 ref=main
@@ -23,7 +23,8 @@ probe=$(mktemp -d)
 trap 'rm -rf "$probe"' EXIT
 
 if ! git clone --depth 1 --quiet --branch main "$CORE_REPO" "$probe/main" 2>/dev/null \
-    || [ ! -f "$probe/main/app/Metering/SpeechSubject.php" ]; then
+    || [ ! -f "$probe/main/app/Metering/SpeechSubject.php" ] \
+    || ! grep -q 'operationId' "$probe/main/app/Metering/SpeechSubject.php"; then
     ref="$SPEECH_CORE_COMMIT"
 fi
 

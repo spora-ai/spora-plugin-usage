@@ -95,7 +95,7 @@ final class UsageLedger
         ]);
         foreach ($settlement->scopes as $scope) {
             $this->addToBucket($scope, null, $settlement->credits, $occurredAt);
-            $this->debitCredits($scope, $settlement->credits);
+            $this->debitCredits($scope, $settlement->credits, requireSufficientBalance: true);
         }
     }
 
@@ -221,14 +221,14 @@ final class UsageLedger
      * their own difference, so one of them loses the race and reads the
      * balance the winner left behind.
      */
-    private function debitCredits(OwnerScope $scope, float $credits): void
+    private function debitCredits(OwnerScope $scope, float $credits, bool $requireSufficientBalance = false): void
     {
         if ($credits <= 0.0) {
             return;
         }
 
         for ($attempt = 0; $attempt < self::DEBIT_ATTEMPTS; $attempt++) {
-            $target = $this->debitTarget($scope, $credits);
+            $target = $this->debitTarget($scope, $credits, $requireSufficientBalance);
 
             if ($target === null) {
                 return;
@@ -251,7 +251,7 @@ final class UsageLedger
      *
      * @return array{observed: mixed, next: float}|null
      */
-    private function debitTarget(OwnerScope $scope, float $credits): ?array
+    private function debitTarget(OwnerScope $scope, float $credits, bool $requireSufficientBalance): ?array
     {
         $row = UsageCredit::query()
             ->where('owner_type', $scope->type)
@@ -264,6 +264,10 @@ final class UsageLedger
         }
 
         $observed = $row->getRawOriginal('balance');
+        $balance = CreditAmount::round((float) $observed);
+        if ($requireSufficientBalance && $balance < CreditAmount::round($credits)) {
+            throw new InsufficientCreditsException('Speech charge exceeds the current credit balance.');
+        }
         $next = CreditAmount::round((float) $observed - $credits);
 
         // A debit that rounds away to nothing is not worth a write: the

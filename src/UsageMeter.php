@@ -18,6 +18,7 @@ use Spora\Metering\UsageDecision;
 use Spora\Metering\UsageMeterInterface;
 use Spora\Plugins\Usage\Services\ConfigurationScope;
 use Spora\Plugins\Usage\Services\CreditService;
+use Spora\Plugins\Usage\Services\InsufficientCreditsException;
 use Spora\Plugins\Usage\Services\PriceBook;
 use Spora\Plugins\Usage\Services\UsageAttribution;
 use Spora\Plugins\Usage\Services\UsageLedger;
@@ -92,7 +93,10 @@ final class UsageMeter implements UsageMeterInterface
         try {
             return Capsule::connection()->transaction(function () use ($context, $subject): ?UsageDecision {
                 $this->reservations->lock($context);
-                $price = $this->priceBook->priceForSpeech($subject->provider, $subject->model);
+                $price = $this->read($context, $subject, 'pricing', fn() => $this->priceBook->priceForSpeech(
+                    $subject->provider,
+                    $subject->model,
+                ));
                 $paid = $subject->installationPaid;
                 $priced = $price !== null;
                 $duration = $this->speechDuration($subject);
@@ -126,21 +130,30 @@ final class UsageMeter implements UsageMeterInterface
                 fn(): ?UsageDecision => $this->settleSpeechInTransaction($context, $subject, $persistTranscript),
                 3,
             );
+        } catch (InsufficientCreditsException) {
+            $this->cleanupSpeechHold($context);
+
+            return new UsageDecision('Insufficient available credits.', scope: 'credits:balance');
         } catch (Throwable $e) {
             $this->logFailure('settle_speech', $context, 'speech', $e);
-            // The transaction may have rolled back after restoring the hold.
-            // Best-effort cleanup here prevents a failed transcript write
-            // from reserving credits until the TTL expires.
-            try {
-                Capsule::connection()->transaction(function () use ($context): void {
-                    $this->reservations->deleteHold($context);
-                }, 3);
-            } catch (Throwable $cleanupError) {
-                $this->logFailure('cancel_speech_hold', $context, 'speech', $cleanupError);
-            }
+            $this->cleanupSpeechHold($context);
+
             return new UsageDecision('Speech settlement failed.', scope: 'speech:settlement');
         } finally {
             $this->forgetReservation($context);
+        }
+    }
+
+    private function cleanupSpeechHold(MeteringContext $context): void
+    {
+        // A failed transaction can restore a provisional hold on rollback.
+        // Remove it separately so it cannot block later calls until TTL.
+        try {
+            Capsule::connection()->transaction(function () use ($context): void {
+                $this->reservations->deleteHold($context);
+            }, 3);
+        } catch (Throwable $cleanupError) {
+            $this->logFailure('cancel_speech_hold', $context, 'speech', $cleanupError);
         }
     }
 

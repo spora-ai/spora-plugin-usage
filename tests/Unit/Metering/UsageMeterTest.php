@@ -162,6 +162,53 @@ it('passes unknown speech prices to the admission policy as unknown', function (
         ->and((float) Capsule::table('usage_ledger')->where('kind', 'speech')->value('credits'))->toBe(0.0);
 })->skip(!class_exists(SpeechSubject::class), 'Core does not expose speech metering.');
 
+it('enforces exhausted speech balances when price lookup fails', function (bool $strict): void {
+    $principalId = createUserPrincipal(UsageFixtures::createUser());
+    UsageFixtures::seedPool('principal', $principalId, 0.0);
+    Capsule::schema()->drop('usage_prices');
+    $meter = usageMeter();
+    if ($strict) {
+        $meter->setAdmissionPolicy(static fn() => null);
+    }
+
+    $decision = $meter->evaluateSpeech(
+        UsageFixtures::context($principalId),
+        new SpeechSubject('openai', 'transcribe', 'unpriced-media', 60000.0, true),
+    );
+
+    expect($decision?->scope)->toBe($strict ? 'usage:unavailable' : 'credits:balance')
+        ->and(Capsule::table('usage_reservations')->count())->toBe(0);
+})->with([false, true])->skip(!class_exists(SpeechSubject::class), 'Core does not expose speech metering.');
+
+it('rolls back speech persistence if the balance falls below the charge before debit', function (): void {
+    $principalId = createUserPrincipal(UsageFixtures::createUser());
+    UsageFixtures::seedPool('principal', $principalId, 10.0);
+    Capsule::table('usage_prices')->insert([
+        'kind' => 'speech', 'provider' => 'openai', 'key' => 'transcribe', 'operation' => '', 'minute_price' => 2.0,
+    ]);
+    $meter = usageMeter();
+    $meter->setAdmissionPolicy(static function () use ($principalId): ?UsageDecision {
+        Capsule::table('usage_credits')->where('owner_type', 'principal')->where('owner_id', $principalId)->update(['balance' => 0]);
+
+        return null;
+    });
+    $persisted = false;
+
+    $decision = $meter->settleSpeech(
+        UsageFixtures::context($principalId),
+        new SpeechSubject('openai', 'transcribe', 'balance-race-media', 60000.0, true),
+        static function () use (&$persisted): void {
+            $persisted = true;
+        },
+    );
+
+    expect($decision?->scope)->toBe('credits:balance')
+        ->and($persisted)->toBeFalse()
+        ->and(Capsule::table('usage_ledger')->where('kind', 'speech')->count())->toBe(0)
+        ->and(Capsule::table('usage_buckets')->count())->toBe(0)
+        ->and(Capsule::table('usage_reservations')->count())->toBe(0);
+})->skip(!class_exists(SpeechSubject::class), 'Core does not expose speech metering.');
+
 it('blocks a run whose credit pool is exhausted', function (): void {
     $userId = UsageFixtures::createUser();
     $principalId = createUserPrincipal($userId);
