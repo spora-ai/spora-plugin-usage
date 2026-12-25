@@ -223,7 +223,7 @@ final class UsagePayloadParser
 
             $price = $this->parsePrice($row, (int) $index);
 
-            $key = $price['kind'] . '|' . $price['provider'] . '|' . $price['key'] . '|' . $price['operation'];
+            $key = serialize([$price['kind'], $price['provider'], $price['key'], $price['operation']]);
             if (isset($seen[$key])) {
                 throw new UsagePayloadException(
                     'CONFLICT',

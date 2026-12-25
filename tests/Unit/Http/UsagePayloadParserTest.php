@@ -311,6 +311,21 @@ it('reads exact provider and model speech minute prices', function (): void {
     ]);
 });
 
+it('distinguishes speech prices with delimiters in provider and model IDs', function (): void {
+    $parser = new UsagePayloadParser();
+    $prices = [
+        ['kind' => 'speech', 'provider' => 'custom|regional', 'key' => 'transcribe', 'minute_price' => 0.125],
+        ['kind' => 'speech', 'provider' => 'custom', 'key' => 'regional|transcribe', 'minute_price' => 0.25],
+    ];
+    $parsed = $parser->parsePrices(jsonRequest('PUT', '/api/v1/usage/prices', ['prices' => $prices]));
+    expect(array_column($parsed, 'minute_price'))->toBe([0.125, 0.25]);
+
+    $duplicate = usageRefusal(fn() => $parser->parsePrices(jsonRequest('PUT', '/api/v1/usage/prices', [
+        'prices' => [$prices[0], $prices[0]],
+    ])));
+    expect($duplicate)->toBe(['status' => 409, 'code' => 'CONFLICT']);
+});
+
 it('refuses speech prices without a provider and irrelevant non-zero rates', function (): void {
     $parser = new UsagePayloadParser();
     $missingProvider = usageRefusal(fn() => $parser->parsePrices(jsonRequest('PUT', '/api/v1/usage/prices', [
