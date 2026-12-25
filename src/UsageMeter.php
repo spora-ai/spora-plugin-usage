@@ -7,6 +7,7 @@ namespace Spora\Plugins\Usage;
 use Closure;
 use Illuminate\Database\Capsule\Manager as Capsule;
 use Psr\Log\LoggerInterface;
+use RuntimeException;
 use Spora\Metering\LlmSubject;
 use Spora\Metering\LlmUsage;
 use Spora\Metering\MeteringContext;
@@ -229,9 +230,15 @@ final class UsageMeter implements UsageMeterInterface
 
     private function speechIdempotencyKey(MeteringContext $context, SpeechSubject $subject): string
     {
+        // Earlier development versions of Core did not expose an operation ID.
+        $operationId = get_object_vars($subject)['operationId'] ?? null;
+        if (!is_string($operationId) || $operationId === '') {
+            throw new RuntimeException('Speech settlement requires a Core speech operation ID.');
+        }
+
         return hash('sha256', serialize([
             $context->principalId,
-            $subject->operationId,
+            $operationId,
             $subject->mediaId,
             $subject->provider,
             $subject->model,
