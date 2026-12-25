@@ -36,6 +36,44 @@ function usageMeter(?LoggerInterface $logger = null): UsageMeter
     );
 }
 
+it('reserves free and unknown speech quotes when an admission policy is installed', function (): void {
+    $principalId = createUserPrincipal(UsageFixtures::createUser());
+    Capsule::table('usage_prices')->insert([
+        'kind' => 'speech', 'provider' => 'openai', 'key' => 'free', 'operation' => '', 'minute_price' => 0.0,
+    ]);
+    $meter = usageMeter();
+    $meter->setAdmissionPolicy(static fn() => null);
+
+    foreach ([
+        new SpeechSubject('openai', 'free', 'free-media', 30000, true),
+        new SpeechSubject('openai', 'unpriced', 'unknown-media', 30000, true),
+    ] as $subject) {
+        $context = UsageFixtures::context($principalId);
+        expect($meter->evaluateSpeech($context, $subject))->toBeNull()
+            ->and(Capsule::table('usage_reservations')->where('kind', 'speech')->count())->toBe(1);
+        $meter->cancelReservation($context);
+    }
+
+    expect(Capsule::table('usage_reservations')->count())->toBe(0)
+        ->and(UsageMeter::RESERVES_POLICY_SPEECH)->toBeTrue();
+})->skip(!class_exists(SpeechSubject::class), 'Core does not expose speech metering.');
+
+it('does not reserve free or unknown speech quotes without an admission policy', function (): void {
+    $principalId = createUserPrincipal(UsageFixtures::createUser());
+    Capsule::table('usage_prices')->insert([
+        'kind' => 'speech', 'provider' => 'openai', 'key' => 'free', 'operation' => '', 'minute_price' => 0.0,
+    ]);
+    $meter = usageMeter();
+
+    foreach ([
+        new SpeechSubject('openai', 'free', 'free-media', 30000, true),
+        new SpeechSubject('openai', 'unpriced', 'unknown-media', 30000, true),
+    ] as $subject) {
+        expect($meter->evaluateSpeech(UsageFixtures::context($principalId), $subject))->toBeNull()
+            ->and(Capsule::table('usage_reservations')->count())->toBe(0);
+    }
+})->skip(!class_exists(SpeechSubject::class), 'Core does not expose speech metering.');
+
 it('settles speech by exact duration once and persists transcript atomically', function (): void {
     $principalId = createUserPrincipal(UsageFixtures::createUser());
     UsageFixtures::seedPool('principal', $principalId, 10.0);

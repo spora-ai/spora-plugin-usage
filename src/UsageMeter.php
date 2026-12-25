@@ -33,6 +33,8 @@ use WeakMap;
 
 final class UsageMeter implements UsageMeterInterface
 {
+    public const RESERVES_POLICY_SPEECH = true;
+
     /** @var WeakMap<MeteringContext, array{LlmPrice|ToolPrice|null,?bool}> */
     private WeakMap $prices;
 
@@ -111,7 +113,7 @@ final class UsageMeter implements UsageMeterInterface
                 if (!$decision?->isHard() && $this->policy !== null) {
                     $decision = ($this->policy)($context, $subject, $quote) ?? $decision;
                 }
-                if (!$decision?->isHard() && $credits !== null && $credits > 0) {
+                if (!$decision?->isHard() && ($this->policy !== null || ($credits !== null && $credits > 0))) {
                     $this->reservations->hold($context, $subject, $quote);
                 }
                 return $decision;
