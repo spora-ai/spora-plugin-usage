@@ -27,6 +27,7 @@ use Spora\Plugins\Usage\Services\UsageLimitService;
 use Spora\Plugins\Usage\Services\UsageReservations;
 use Spora\Plugins\Usage\ValueObjects\CreditAmount;
 use Spora\Plugins\Usage\ValueObjects\LlmPrice;
+use Spora\Plugins\Usage\ValueObjects\SpeechPrice;
 use Spora\Plugins\Usage\ValueObjects\SpeechSettlement;
 use Spora\Plugins\Usage\ValueObjects\ToolPrice;
 use Throwable;
@@ -38,6 +39,9 @@ final class UsageMeter implements UsageMeterInterface
 
     /** @var WeakMap<MeteringContext, array{LlmPrice|ToolPrice|null,?bool}> */
     private WeakMap $prices;
+
+    /** @var WeakMap<MeteringContext, array{price: ?SpeechPrice}> */
+    private WeakMap $speechPrices;
 
     private ?Closure $policy = null;
 
@@ -52,6 +56,7 @@ final class UsageMeter implements UsageMeterInterface
         private readonly UsageReservations $reservations = new UsageReservations(),
     ) {
         $this->prices = new WeakMap();
+        $this->speechPrices = new WeakMap();
     }
 
     /**
@@ -93,8 +98,9 @@ final class UsageMeter implements UsageMeterInterface
     /** Speech is priced by duration and never consumes token or tool-call limits. */
     public function evaluateSpeech(MeteringContext $context, SpeechSubject $subject): ?UsageDecision
     {
+        unset($this->speechPrices[$context]);
         try {
-            return Capsule::connection()->transaction(function () use ($context, $subject): ?UsageDecision {
+            [$decision, $price] = Capsule::connection()->transaction(function () use ($context, $subject): array {
                 $this->reservations->lock($context);
                 $price = $this->read($context, $subject, 'pricing', fn() => $this->priceBook->priceForSpeech(
                     $subject->provider,
@@ -117,8 +123,13 @@ final class UsageMeter implements UsageMeterInterface
                 if (!$decision?->isHard() && ($this->policy !== null || ($credits !== null && $credits > 0))) {
                     $this->reservations->hold($context, $subject, $quote);
                 }
-                return $decision;
+                return [$decision, $price];
             }, 3);
+            if (!$decision?->isHard()) {
+                // Null and zero prices are part of the admission decision too.
+                $this->speechPrices[$context] = ['price' => $price];
+            }
+            return $decision;
         } catch (Throwable $e) {
             $this->logFailure('evaluate_speech', $context, 'speech', $e);
             return $this->policy === null ? null : new UsageDecision('Usage check unavailable.', scope: 'usage:unavailable');
@@ -180,7 +191,12 @@ final class UsageMeter implements UsageMeterInterface
         Closure $persistTranscript,
         string $key,
     ): ?UsageDecision {
-        $price = $this->priceBook->priceForSpeech($subject->provider, $subject->model);
+        // A preflight makes the admitted price authoritative for this request,
+        // including an explicitly free or currently unpriced model. Direct
+        // settlement without a preflight retains the historical live lookup.
+        $price = $this->speechPrices->offsetExists($context)
+            ? $this->speechPrices[$context]['price']
+            : $this->priceBook->priceForSpeech($subject->provider, $subject->model);
         $duration = $this->speechDuration($subject);
         $installationPaid = $subject->installationPaid;
         $paid = $installationPaid === true;
@@ -359,6 +375,7 @@ final class UsageMeter implements UsageMeterInterface
 
         $this->reservations->forget($context);
         unset($this->prices[$context]);
+        unset($this->speechPrices[$context]);
     }
 
     public function recordLlmUsage(MeteringContext $context, LlmUsage $usage): void

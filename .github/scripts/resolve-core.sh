@@ -15,7 +15,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 
-SPEECH_CORE_COMMIT='09f6da99cd4c9ba711b2b6b4b1b93226f66fd098'
+SPEECH_CORE_COMMIT='405e3347f9fd9e2d6ff93f6e23fe5965a7e02790'
 CORE_REPO='https://github.com/spora-ai/spora-core.git'
 
 ref=main

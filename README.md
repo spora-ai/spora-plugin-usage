@@ -102,6 +102,8 @@ A malformed value is a **400** and a value the server reads but will not store â
 
 Speech prices are keyed by the exact `provider` and model `key`, with an explicit `minute_price` in credits per minute and an empty `operation`. Include `replace_speech: true` when intentionally replacing or deleting speech prices. Speech rows included without that marker are ignored, preserving the existing server-side speech price set for clients that predate speech pricing.
 
+A speech request keeps the rate selected at admission. Settlement applies that rate to the measured duration and checks the current balance and limits. Price-book changes apply to later admissions.
+
 ## Settings
 
 One setting, declared bare and rewritten by the host to `SPORA_USAGE_RETENTION_DAYS`:
