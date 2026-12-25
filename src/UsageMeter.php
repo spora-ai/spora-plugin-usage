@@ -7,7 +7,6 @@ namespace Spora\Plugins\Usage;
 use Closure;
 use Illuminate\Database\Capsule\Manager as Capsule;
 use Psr\Log\LoggerInterface;
-use RuntimeException;
 use Spora\Metering\LlmSubject;
 use Spora\Metering\LlmUsage;
 use Spora\Metering\MeteringContext;
@@ -21,6 +20,7 @@ use Spora\Plugins\Usage\Services\ConfigurationScope;
 use Spora\Plugins\Usage\Services\CreditService;
 use Spora\Plugins\Usage\Services\InsufficientCreditsException;
 use Spora\Plugins\Usage\Services\PriceBook;
+use Spora\Plugins\Usage\Services\SpeechOperationIdMissingException;
 use Spora\Plugins\Usage\Services\UsageAttribution;
 use Spora\Plugins\Usage\Services\UsageLedger;
 use Spora\Plugins\Usage\Services\UsageLimitService;
@@ -249,7 +249,7 @@ final class UsageMeter implements UsageMeterInterface
         // Earlier development versions of Core did not expose an operation ID.
         $operationId = get_object_vars($subject)['operationId'] ?? null;
         if (!is_string($operationId) || $operationId === '') {
-            throw new RuntimeException('Speech settlement requires a Core speech operation ID.');
+            throw new SpeechOperationIdMissingException('Speech settlement requires a Core speech operation ID.');
         }
 
         return hash('sha256', serialize([

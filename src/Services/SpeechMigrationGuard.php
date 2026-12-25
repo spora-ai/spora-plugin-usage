@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace Spora\Plugins\Usage\Services;
 
 use Illuminate\Database\Capsule\Manager as Capsule;
-use RuntimeException;
 
 /** Refuse speech schema rollback while data still depends on its columns. */
 final class SpeechMigrationGuard
@@ -34,7 +33,7 @@ final class SpeechMigrationGuard
 
     private static function refuse(): never
     {
-        throw new RuntimeException(
+        throw new SpeechRollbackBlockedException(
             'Cannot roll back speech metering while speech prices, ledger records, or active reservations exist. Preserve and restore that data before downgrading.',
         );
     }

@@ -549,14 +549,12 @@ final class UsagePayloadParser
      */
     private function parsePriceAmounts(array $row, int $index): array
     {
+        $isSpeech = ($row['kind'] ?? null) === UsagePrice::KIND_SPEECH;
         $amounts = [];
 
         foreach (self::PRICE_FIELDS as $field) {
-            $value = $field === 'minute_price'
-                && ($row['kind'] ?? null) === UsagePrice::KIND_SPEECH
-                && array_key_exists($field, $row)
-                ? $row[$field]
-                : ($row[$field] ?? 0);
+            $required = $isSpeech && $field === 'minute_price';
+            $value = $row[$field] ?? ($required ? null : 0);
             if ((!is_int($value) && !is_float($value)) || !is_finite((float) $value)) {
                 throw new UsagePayloadException(
                     'BAD_REQUEST',
@@ -574,20 +572,13 @@ final class UsagePayloadParser
             $amounts[$field] = round((float) $value, 8);
         }
 
-        if (($row['kind'] ?? null) === UsagePrice::KIND_SPEECH) {
-            foreach ($amounts as $field => $amount) {
-                if ($field !== 'minute_price' && $amount !== 0.0) {
-                    throw new UsagePayloadException(
-                        'INVALID_PRICE',
-                        "prices[{$index}].{$field} must be zero for a speech price.",
-                        Response::HTTP_UNPROCESSABLE_ENTITY,
-                    );
-                }
-            }
-        } elseif ($amounts['minute_price'] !== 0.0) {
+        $foreignAmounts = $isSpeech ? array_diff_key($amounts, ['minute_price' => true]) : ['minute_price' => $amounts['minute_price']];
+        $field = array_key_first(array_filter($foreignAmounts));
+        $message = $isSpeech ? 'must be zero for a speech price.' : 'is only valid for a speech price.';
+        if ($field !== null) {
             throw new UsagePayloadException(
                 'INVALID_PRICE',
-                "prices[{$index}].minute_price is only valid for a speech price.",
+                "prices[{$index}].{$field} {$message}",
                 Response::HTTP_UNPROCESSABLE_ENTITY,
             );
         }
